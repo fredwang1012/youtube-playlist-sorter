@@ -61,6 +61,22 @@ def _locked(path: Path, wait: float):
         yield
 
 
+def _failure(err: Exception) -> tuple[str, RunOutcome]:
+    """(kind, outcome) for a failed run. Messages are fixed text or our own error messages, never a token."""
+    if isinstance(err, auth.AuthExpiredError):
+        return "auth_expired", RunOutcome("error", None, "Google auth expired or was revoked; sign in again.", err)
+    if isinstance(err, auth.AuthError):
+        return "auth", RunOutcome("error", None, f"Google auth failed: {err}", err)
+    if isinstance(err, YouTubeError):
+        return "youtube", RunOutcome("error", None, str(err), err)
+    if isinstance(err, NotImplementedInThisVersion):
+        return "unsupported", RunOutcome("error", None, str(err), err)
+    if isinstance(err, NETWORK_ERRORS):
+        return "network", RunOutcome("error", None, "Network unavailable, try again later.", err)
+    log.exception("run failed")  # a background run has no caller to report to
+    return "unexpected", RunOutcome("error", None, f"Run failed: {type(err).__name__}", err)
+
+
 def run_now(
     trigger: Trigger,
     *,
@@ -87,31 +103,31 @@ def run_now(
             return RunOutcome("error", None, "Graph is invalid: " + "; ".join(err.errors), err)
         except OSError as err:
             return RunOutcome("error", None, f"Cannot read graph file {cfg.graph_path}: {err.strerror or type(err).__name__}", err)
+    now = now or datetime.now(timezone.utc)
     try:
         with _locked(cfg.data_dir / "run.lock", wait):
-            yt, meter = make_client()
             state = State(cfg.data_dir / "state.db")
             try:
-                report = runner.run(
-                    graph, yt, state, meter, now or datetime.now(timezone.utc), cfg.daily_quota_budget,
-                    allow_any_playlist=cfg.allow_any_playlist, fetch=runner.fetch_url, backfill=backfill,
-                    trigger=trigger,
-                )
+                # the runs row comes first, so a run that fails (even at sign-in) still shows in Activity
+                run_id = state.start_run(now)
+                try:
+                    yt, meter = make_client()
+                    report = runner.run(
+                        graph, yt, state, meter, now, cfg.daily_quota_budget,
+                        allow_any_playlist=cfg.allow_any_playlist, fetch=runner.fetch_url, backfill=backfill,
+                        trigger=trigger, run_id=run_id,
+                    )
+                except Exception as err:
+                    kind, outcome = _failure(err)
+                    counted = state.run_summary(run_id) or {"trigger": trigger}  # what runner.run saved, if anything
+                    state.finish_run(run_id, now, {**counted, "trigger": trigger, "error": outcome.message, "kind": kind})
+                    return outcome
             finally:
                 state.close()
     except AlreadyRunning as err:
         return RunOutcome("already_running", None, "Another run is in progress.", err)
-    except auth.AuthExpiredError as err:
-        return RunOutcome("error", None, "Google auth expired or was revoked; sign in again.", err)
-    except auth.AuthError as err:
-        return RunOutcome("error", None, f"Google auth failed: {err}", err)
-    except (YouTubeError, NotImplementedInThisVersion) as err:
-        return RunOutcome("error", None, str(err), err)
-    except NETWORK_ERRORS as err:
-        return RunOutcome("error", None, "Network unavailable, try again later.", err)
-    except Exception as err:  # a background run has no caller to report to
-        log.exception("run failed")
-        return RunOutcome("error", None, f"Run failed: {type(err).__name__}", err)
+    except Exception as err:  # before the runs row exists, e.g. the state database cannot be opened
+        return _failure(err)[1]
     filed = sum(report.filed.values())
     return RunOutcome("done", report, f"Filed {filed} video(s), {len(report.errors) + len(report.config_errors)} error(s).")
 

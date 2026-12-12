@@ -9,7 +9,7 @@ from app.config import settings
 from app.detect import detect_new, parse_duration
 from app.state import State
 from app.youtube import ForbiddenError, NotFoundError, QuotaExceededError, QuotaMeter, RateLimitedError, RealYouTube
-from tests.test_auth import FakeService
+from tests.test_auth import FakeService, http_error
 
 FIXTURE = Path(__file__).parent / "fixtures" / "channel_feed.xml"
 CH = "UCaaaaaaaaaaaaaaaaaaaaaa"
@@ -39,8 +39,10 @@ def video_item(vid, ch=CH, duration="PT10M", live="none"):
 class FakeYT:
     """Records calls; videos.list answers every id except those starting with 'gone'."""
 
-    def __init__(self, uploads=None):
+    def __init__(self, uploads=None, durations=None, shorts=None):
         self.uploads = uploads or {}
+        self.durations = durations or {}  # video id -> ISO duration; PT10M when absent
+        self.shorts = shorts or {}  # channel id -> the ids in its Shorts list, or an exception to raise
         self.calls = []
 
     def channels_uploads_playlist(self, channel_id):
@@ -57,7 +59,14 @@ class FakeYT:
 
     def videos(self, ids):
         self.calls.append(("videos", list(ids)))
-        return [video_item(v) for v in ids if not v.startswith("gone")]
+        return [video_item(v, duration=self.durations.get(v, "PT10M")) for v in ids if not v.startswith("gone")]
+
+    def shorts_ids(self, channel_id):
+        self.calls.append(("shorts", channel_id))
+        found = self.shorts.get(channel_id, set())
+        if isinstance(found, Exception):
+            raise found
+        return set(found)
 
 
 @pytest.fixture
@@ -172,12 +181,62 @@ def test_unknown_duration_is_not_a_short():
     assert detect.to_video(video_item("v", duration="garbage")).is_short is False
 
 
-@pytest.mark.parametrize("duration,live,short", [
-    ("PT59S", "none", True), ("PT3M", "none", True), ("PT3M1S", "none", False),
-    ("PT30S", "live", False), ("P0D", "upcoming", False),
-])
-def test_shorts_heuristic(duration, live, short):
-    assert detect.to_video(video_item("v", duration=duration, live=live)).is_short is short
+@pytest.mark.parametrize("duration,live", [("PT59S", "none"), ("PT3M", "none"), ("PT30S", "live"), ("P0D", "upcoming")])
+def test_length_alone_does_not_make_a_short(duration, live):
+    # a horizontal 2-minute video is not a Short; detect_new asks the channel's Shorts list instead
+    assert detect.to_video(video_item("v", duration=duration, live=live)).is_short is False
+
+
+def test_two_minute_horizontal_video_is_not_a_short(state):
+    state.mark_channel_known(CH, NOW)
+    yt = FakeYT(durations={"v1": "PT2M", "s1": "PT50S", "long": "PT10M"}, shorts={CH: {"s1"}})
+    out = run(state, yt, {CH: feed_xml(CH, ["v1", "s1", "long"])}, need_shorts=True)
+    assert {v.video_id: v.is_short for v in out.videos} == {"v1": False, "s1": True, "long": False}
+    assert [c for c in yt.calls if c[0] == "shorts"] == [("shorts", CH)]  # one call per channel
+    assert out.errors == []
+
+
+def test_shorts_list_is_not_read_when_no_node_needs_it(state):
+    state.mark_channel_known(CH, NOW)
+    yt = FakeYT(durations={"s1": "PT50S"}, shorts={CH: {"s1"}})
+    out = run(state, yt, {CH: feed_xml(CH, ["s1"])})
+    assert [c for c in yt.calls if c[0] == "shorts"] == [] and out.videos[0].is_short is False
+
+
+def test_shorts_list_is_only_read_for_channels_with_short_videos(state):
+    other = "UCbbbbbbbbbbbbbbbbbbbbbb"
+    for c in (CH, other):
+        state.mark_channel_known(c, NOW)
+    yt = FakeYT(durations={"s1": "PT50S"}, shorts={CH: {"s1"}})
+    run(state, yt, {CH: feed_xml(CH, ["s1"]), other: feed_xml(other, ["long"])}, need_shorts=True)
+    assert [c for c in yt.calls if c[0] == "shorts"] == [("shorts", CH)]
+
+
+def test_unreadable_shorts_list_falls_back_to_one_minute(state):
+    state.mark_channel_known(CH, NOW)
+    yt = FakeYT(durations={"v1": "PT2M", "s1": "PT50S"}, shorts={CH: ForbiddenError("no")})
+    out = run(state, yt, {CH: feed_xml(CH, ["v1", "s1"])}, need_shorts=True)
+    assert {v.video_id: v.is_short for v in out.videos} == {"v1": False, "s1": True}
+    assert len(out.errors) == 1 and out.errors[0][0] == CH and "60 seconds" in out.errors[0][1]
+
+
+@pytest.mark.parametrize("err", [QuotaExceededError("q"), RateLimitedError("r")])
+def test_quota_and_rate_errors_on_the_shorts_list_propagate(state, err):
+    state.mark_channel_known(CH, NOW)
+    yt = FakeYT(durations={"s1": "PT50S"}, shorts={CH: err})
+    with pytest.raises(type(err)):
+        run(state, yt, {CH: feed_xml(CH, ["s1"])}, need_shorts=True)
+
+
+def test_shorts_ids_reads_the_uush_playlist_through_real_wrapper():
+    svc = FakeService(playlistItems=[{"items": [{"contentDetails": {"videoId": "s1"}}, {"contentDetails": {"videoId": "s2"}}]},
+                                     http_error(404, "playlistNotFound")])
+    meter = QuotaMeter()
+    yt = RealYouTube(svc, meter)
+    assert yt.shorts_ids(CH) == {"s1", "s2"}
+    assert svc.log[0][2]["playlistId"] == "UUSH" + CH[2:] and svc.log[0][2]["maxResults"] == 50
+    assert yt.shorts_ids(CH) == set()  # a channel with no Shorts has no such playlist
+    assert meter.by_call == {"playlistItems.list": 2}
 
 
 def test_to_video_maps_metadata():

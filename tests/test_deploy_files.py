@@ -37,8 +37,10 @@ SANDBOX = {
     "CapabilityBoundingSet": "",  # empty: no capabilities at all
 }
 # the web service signs people in; a timer run only needs the YouTube token
-UNIT_CREDENTIALS = {"ytps.service": CREDENTIALS, "ytps-run.service": ("refresh-token",)}
-SERVICES = ("ytps.service", "ytps-run.service")
+UNIT_CREDENTIALS = {"ytps.service": CREDENTIALS, "ytps-run.service": ("refresh-token",),
+                    "ytps-alert@.service": ("alert-webhook",)}
+SERVICES = ("ytps.service", "ytps-run.service", "ytps-alert@.service")
+UNITS = ("ytps.service", "ytps-run.service", "ytps-run.timer", "ytps-alert@.service")
 
 
 def text(name: str) -> str:
@@ -185,6 +187,30 @@ def test_push_moves_refresh_token_on_stdin():
     assert "secretstore.get(auth.REFRESH_TOKEN)" in block
 
 
-@pytest.mark.parametrize("name", ["ytps.service", "ytps-run.service", "ytps-run.timer", "setup.sh", "push.sh"])
+@pytest.mark.parametrize("name", [*UNITS, "setup.sh", "push.sh"])
 def test_lf_line_endings(name):
     assert b"\r\n" not in (DEPLOY / name).read_bytes()
+
+
+# --- a failed scheduled run sends an alert ---
+
+def test_failed_run_starts_the_alert_unit():
+    run = unit("ytps-run.service")
+    assert run["Unit"]["OnFailure"] == ["ytps-alert@%n.service"]
+    assert run["Service"]["SuccessExitStatus"] == ["3"]  # another run held the lock: not a failure
+
+
+def test_alert_unit_posts_from_a_credential():
+    alert = unit("ytps-alert@.service")
+    service = alert["Service"]
+    assert service["Type"] == ["oneshot"] and "Install" not in alert
+    assert service["ExecStart"] == ["/opt/ytps-venv/bin/python -m app.alert %i"]
+    assert "OnFailure" not in alert["Unit"]  # an alert that fails does not alert about itself
+    assert "alert-webhook" in text("setup.sh")  # imported like the other secrets, on stdin
+
+
+def test_push_installs_every_unit():
+    script = text("push.sh")
+    line = next(line for line in script.splitlines() if "/etc/systemd/system/" in line and "install" in line)
+    for name in UNITS:
+        assert f"/opt/ytps/deploy/{name}" in line, name

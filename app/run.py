@@ -37,6 +37,11 @@ RATE_LIMIT_PAUSE_SECONDS = 2
 PLAYLIST_LIMIT = 5000
 FULL_KEY = "playlist_full:"  # kv key prefix; the timestamp says when the playlist was found full
 FULL_TTL = timedelta(hours=24)
+# A premiere or live stream is listed before it has aired. It waits, unseen, until it has; the kv timestamp says
+# when it was first held back, and after HOLD_MAX it is given up (marked seen) so a stream that never ends is dropped.
+HOLD_KEY = "held:"
+HOLD_MAX = timedelta(days=7)
+HELD_STATES = ("upcoming", "live")
 
 
 def quota_day(now: datetime) -> str:
@@ -50,6 +55,7 @@ class Report:
     filed: Counter = field(default_factory=Counter)  # playlist id -> inserted
     already: int = 0  # filings skipped because they were already recorded or already on YouTube
     deferred: int = 0  # filings not attempted (budget, rate limit, quota); their videos stay unseen
+    held: int = 0  # premieres and live streams not yet aired; they stay unseen and are checked again next run
     dropped_by_node: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     config_errors: list[str] = field(default_factory=list)
@@ -97,7 +103,34 @@ def detect_recent(
         return subs
 
     channels = sorted(required_channels(graph, resolver))
-    return detect_new(channels, yt, state, lambda: now, fetch=fetch, backfill=backfill), subs
+    need_shorts = any(n.type == "filter.shorts" for n in graph.nodes.values())
+    return detect_new(channels, yt, state, lambda: now, fetch=fetch, backfill=backfill, need_shorts=need_shorts), subs
+
+
+def hold_back(videos: list[Video], state: State, now: datetime) -> tuple[list[Video], list[Video], list[Video]]:
+    """Split off premieres and live streams that have not aired: (ready, held, given up).
+
+    Held videos are left unseen so a later run sees them again once they have aired. One held for longer than
+    HOLD_MAX is given up: marked seen and returned in the third list.
+    """
+    ready, held, expired = [], [], []
+    for v in videos:
+        key = HOLD_KEY + v.video_id
+        entry = state.kv_get(key)
+        if v.live_broadcast_content not in HELD_STATES:
+            if entry:
+                state.kv_delete(key)
+            ready.append(v)
+        elif entry is None:
+            state.kv_set(key, v.live_broadcast_content, now)
+            held.append(v)
+        elif now - entry[1] > HOLD_MAX:
+            state.kv_delete(key)
+            state.mark_seen(v.video_id, v.channel_id, now)
+            expired.append(v)
+        else:
+            held.append(v)
+    return ready, held, expired
 
 
 class _Defer(Exception):
@@ -222,12 +255,18 @@ def run(
     sleep: Callable[[float], None] = time.sleep,
     backfill: int = 0,
     trigger: str | None = None,
+    run_id: int | None = None,
 ) -> Report:
-    """Execute one run. In a dry run `state` must be a throwaway copy. Quota used is persisted even on failure."""
+    """Execute one run. In a dry run `state` must be a throwaway copy. Quota used is persisted even on failure.
+
+    `run_id` is a runs row the caller already started (jobs.run_now starts it before sign-in); without one a real
+    run starts its own.
+    """
     day = quota_day(now)
     report = Report(dry_run=dry_run, budget=budget)
     ctx = _Ctx(yt, state, meter, now, day, report, sleep)
-    run_id = None if dry_run else state.start_run(now)
+    if not dry_run and run_id is None:
+        run_id = state.start_run(now)
     try:
         _run(ctx, graph, allow_any_playlist, fetch, backfill)
     except QuotaExceededError:
@@ -251,7 +290,7 @@ def run(
 def _summary(r: Report, trigger: str | None) -> dict:
     return {
         "trigger": trigger, "new_videos": r.new_videos, "filed": dict(r.filed), "already": r.already,
-        "deferred": r.deferred, "errors": [*r.config_errors, *r.errors], "gave_up": list(r.gave_up),
+        "deferred": r.deferred, "held": r.held, "errors": [*r.config_errors, *r.errors], "gave_up": list(r.gave_up),
         "units_run": r.units_run, "units_today": r.units_today, "budget": r.budget,
     }
 
@@ -288,11 +327,14 @@ def _run(ctx: _Ctx, graph: Graph, allow_any: bool, fetch: Fetcher, backfill: int
                     return
 
     detection, subs = detect_recent(graph, yt, state, now, fetch, backfill)
-    videos = detection.videos
-    report.new_videos = len(videos)
+    report.new_videos = len(detection.videos)
     report.fallback_channels = len(detection.fallback_channels)
     for ch, kind in detection.errors:
         report.errors.append(f"channel {ch}: {kind}")
+    videos, held, expired = hold_back(detection.videos, state, now)
+    report.held = len(held)
+    for v in expired:
+        report.errors.append(f"{v.title!r} ({v.video_id}) had not aired after {HOLD_MAX.days} days; gave up on it")
 
     result = execute(graph, videos, now, subscriptions=subs)
     by_id = {v.video_id: v for v in videos}
@@ -380,6 +422,8 @@ def render(report: Report, graph: Graph | None = None) -> str:
     lines.append(f"{'DRY RUN - nothing written. ' if report.dry_run else ''}New videos: {report.new_videos}")
     if report.fallback_channels:
         lines.append(f"  ({report.fallback_channels} channel(s) read via the uploads playlist because RSS failed)")
+    if report.held:
+        lines.append(f"Held until they air: {report.held} (premieres and live streams; checked again next run)")
     if report.dry_run and report.result:
         lines += _render_nodes(report)
         lines.append("Projected filings per playlist:")
@@ -440,6 +484,7 @@ def _render_nodes(report: Report) -> list[str]:
 def preview_node(graph: Graph, node_id: str, yt, state, now, fetch, backfill) -> list[Video]:
     """Recent unseen videos that pass the node (read-only: `state` must be a throwaway copy)."""
     detection, subs = detect_recent(graph, yt, state, now, fetch, backfill)
-    result = execute(graph, detection.videos, now, subscriptions=subs)
-    by_id = {v.video_id: v for v in detection.videos}
+    videos, _held, _expired = hold_back(detection.videos, state, now)  # as a real run would: they are not filed yet
+    result = execute(graph, videos, now, subscriptions=subs)
+    by_id = {v.video_id: v for v in videos}
     return [by_id[vid] for vid, trace in result.traces.items() if any(t.node_id == node_id and t.outcome != "drop" for t in trace)]

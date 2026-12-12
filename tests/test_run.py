@@ -49,6 +49,9 @@ class FakeYT:
         self.calls = []
         self.queues = {}  # playlist id -> raw playlistItems resources
         self.deletes = []
+        self.live = {}  # video id -> liveBroadcastContent; "none" when absent
+        self.durations = {}  # video id -> ISO duration; PT10M when absent
+        self.shorts = set()  # ids in the channel's Shorts list
 
     def _read(self, name):
         self.calls.append(name)
@@ -64,7 +67,11 @@ class FakeYT:
 
     def videos(self, ids):
         self._read("videos")
-        return [video_item(v) for v in ids]
+        return [video_item(v, live=self.live.get(v, "none"), duration=self.durations.get(v, "PT10M")) for v in ids]
+
+    def shorts_ids(self, channel_id):
+        self._read("shorts")
+        return set(self.shorts)
 
     def insert_into_playlist(self, playlist_id, video_id):
         self.calls.append("insert")
@@ -633,3 +640,61 @@ def test_network_down_exits_4_without_traceback(monkeypatch, capsys, exc):
     assert cli.main(["whoami"]) == 4
     err = capsys.readouterr().err
     assert err == "Error: network unavailable, try again later.\n"
+
+
+# --- premieres and live streams wait until they have aired ---
+
+def test_upcoming_video_is_held_then_filed_once_it_has_aired(state):
+    yt = FakeYT()
+    yt.live = {"v1": "upcoming", "v2": "live"}
+    r = go(graph(), yt, state, ["v1", "v2", "v3"])
+    assert yt.inserts == [(PL1, "v3")]
+    assert r.held == 2 and state.seen(["v1", "v2", "v3"]) == {"v3"}
+    assert "Held until they air: 2" in runner.render(r)
+    assert state.recent_runs()[0]["summary"]["held"] == 2
+    yt.live = {"v2": "live"}  # the premiere has aired; the stream is still on
+    fresh_meter(yt)
+    r = go(graph(), yt, state, ["v1", "v2", "v3"])
+    assert yt.inserts == [(PL1, "v3"), (PL1, "v1")] and r.held == 1
+    assert state.kv_get(runner.HOLD_KEY + "v1") is None  # nothing left behind once it is handled
+
+
+def test_held_video_is_given_up_after_seven_days(state):
+    yt = FakeYT()
+    yt.live = {"v1": "upcoming"}
+    go(graph(), yt, state, ["v1"])
+    later = NOW + runner.HOLD_MAX - timedelta(minutes=1)
+    r = runner.run(graph(), yt, state, yt.meter, later, 8000, fetch=fetcher(["v1"]), sleep=lambda _s: None)
+    assert r.held == 1 and state.seen(["v1"]) == set()  # the wait counts from the first time it was held
+    r = runner.run(graph(), yt, state, yt.meter, NOW + timedelta(days=8), 8000, fetch=fetcher(["v1"]),
+                   sleep=lambda _s: None)
+    assert yt.inserts == [] and r.held == 0 and state.seen(["v1"]) == {"v1"}
+    assert any("v1" in e and "7 days" in e for e in r.errors)
+    assert state.kv_get(runner.HOLD_KEY + "v1") is None
+
+
+def test_dry_run_and_preview_hold_the_same_videos(state):
+    yt = FakeYT()
+    yt.live = {"v1": "upcoming"}
+    r = go(graph(), yt, state, ["v1", "v2"], dry_run=True)
+    assert r.held == 1 and sum(r.projected.values()) == 1 and yt.inserts == []
+    assert "Held until they air: 1" in runner.render(r)
+    shown = runner.preview_node(graph(), "d0", yt, state, NOW, fetcher(["v1", "v2"]), 0)
+    assert [v.video_id for v in shown] == ["v2"]
+
+
+def test_no_shorts_node_files_a_short_ordinary_video_and_drops_a_real_short(state):
+    g = parse_graph({"version": 1, "nodes": [
+        {"id": "s", "type": "source.channel", "params": {"channel_id": CH}},
+        {"id": "ns", "type": "filter.shorts", "params": {"mode": "exclude"}},
+        {"id": "d", "type": "destination.playlist", "params": {"playlist_id": PL1}}],
+        "edges": [{"from": "s", "to": "ns"}, {"from": "ns", "to": "d"}]})
+    yt = FakeYT()
+    yt.durations = {"v1": "PT2M", "s1": "PT40S"}
+    yt.shorts = {"s1"}
+    r = go(g, yt, state, ["v1", "s1"])
+    assert yt.inserts == [(PL1, "v1")] and r.dropped_by_node == {"ns": 1}
+    assert yt.calls.count("shorts") == 1
+    fresh_meter(yt)
+    go(graph(), yt, state, ["v9"])  # no Shorts filter in the graph: the list is not read
+    assert yt.calls.count("shorts") == 1

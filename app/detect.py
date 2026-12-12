@@ -1,14 +1,15 @@
 """Find uploads not yet processed: RSS first (free), the uploads playlist as a fallback, then enrich via videos.list."""
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Callable
 
 from app.rss import FEED_SIZE, FeedEntry, Fetcher, RssError, fetch_feed, fetch_url
 from app.state import State
-from app.youtube import ForbiddenError, NotFoundError, YouTubeAPI
+from app.youtube import ForbiddenError, NotFoundError, QuotaExceededError, RateLimitedError, YouTubeAPI
 
-SHORT_MAX_SECONDS = 180
+SHORT_MAX_SECONDS = 180  # a Short is at most 3 minutes long, but so are many ordinary videos
+SHORT_FALLBACK_SECONDS = 60  # when a channel's Shorts list cannot be read, only this short counts as a Short
 FALLBACK_MAX_ITEMS = 50
 
 _DURATION = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
@@ -34,7 +35,8 @@ class Video:
     live_broadcast_content: str
     published_at: datetime
     duration_seconds: int
-    # Heuristic: the API has no Shorts flag, so a short non-live video is assumed to be a Short.
+    # The API has no Shorts flag. detect_new sets it from the channel's Shorts list (see _mark_shorts) when the
+    # graph has a Shorts filter; otherwise it stays False.
     is_short: bool
 
 
@@ -42,7 +44,8 @@ class Video:
 class Detection:
     videos: list[Video] = field(default_factory=list)
     fallback_channels: list[str] = field(default_factory=list)  # channels read via the uploads playlist
-    errors: list[tuple[str, str]] = field(default_factory=list)  # (channel_id, error class) for skipped channels
+    # (channel_id, what went wrong): skipped channels, and channels whose Shorts list could not be read
+    errors: list[tuple[str, str]] = field(default_factory=list)
     dropped: list[str] = field(default_factory=list)  # ids missing from videos.list; already marked seen
 
 
@@ -60,7 +63,7 @@ def to_video(item: dict[str, Any]) -> Video:
         live_broadcast_content=live,
         published_at=datetime.fromisoformat(sn["publishedAt"]),
         duration_seconds=seconds,
-        is_short=0 < seconds <= SHORT_MAX_SECONDS and live == "none",
+        is_short=False,
     )
 
 
@@ -82,13 +85,15 @@ def detect_new(
     fetch: Fetcher = fetch_url,
     backfill: int = 0,
     fallback_max_items: int = FALLBACK_MAX_ITEMS,
+    need_shorts: bool = False,
 ) -> Detection:
     """Unseen, enriched uploads for the channels.
 
     A channel's first run marks its current items as seen (no flood) and returns only the newest `backfill`.
     Returned videos are not marked seen: the caller marks them once they are handled. Videos that videos.list no
     longer returns (private/deleted) are marked seen here and listed in `dropped`. A channel that is not found or
-    forbidden is recorded in `errors`; quota and rate-limit errors propagate.
+    forbidden is recorded in `errors`; quota and rate-limit errors propagate. With `need_shorts`, `is_short` is set
+    from each channel's Shorts list (one read per channel that has a video of 3 minutes or less).
     """
     result = Detection()
     pending: list[FeedEntry] = []
@@ -113,7 +118,35 @@ def detect_new(
                 result.dropped.append(vid)
                 state.mark_seen(vid, channel_of[vid], now())
         result.videos = [to_video(by_id[vid]) for vid in unique if vid in by_id]
+        if need_shorts:
+            result.videos = _mark_shorts(result.videos, yt, result)
     return result
+
+
+def _mark_shorts(videos: list[Video], yt: YouTubeAPI, result: Detection) -> list[Video]:
+    """Set `is_short` from the Shorts list of each channel with a video short enough to be one.
+
+    A channel whose list cannot be read falls back to "60 seconds or less" and is noted in `result.errors`; quota
+    and rate-limit errors propagate.
+    """
+    candidates = [
+        v for v in videos if v.live_broadcast_content == "none" and 0 < v.duration_seconds <= SHORT_MAX_SECONDS
+    ]
+    shorts: dict[str, set[str] | None] = {}
+    for ch in dict.fromkeys(v.channel_id for v in candidates):
+        try:
+            shorts[ch] = yt.shorts_ids(ch)
+        except (QuotaExceededError, RateLimitedError):
+            raise
+        except Exception as err:  # any other failure: fall back for this channel only
+            shorts[ch] = None
+            why = f"Shorts list unreadable ({type(err).__name__})"
+            result.errors.append((ch, f"{why}; counting {SHORT_FALLBACK_SECONDS} seconds or less as a Short"))
+    marked = {v.video_id for v in candidates if (
+        v.video_id in shorts[v.channel_id] if shorts[v.channel_id] is not None
+        else v.duration_seconds <= SHORT_FALLBACK_SECONDS
+    )}
+    return [replace(v, is_short=True) if v.video_id in marked else v for v in videos]
 
 
 def _channel_fresh(

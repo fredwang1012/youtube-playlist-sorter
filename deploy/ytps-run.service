@@ -4,6 +4,8 @@
 Description=youtube-playlist-sorter scheduled run
 Wants=network-online.target
 After=network-online.target
+# a failed run posts an alert (deploy/ytps-alert@.service); exit 3 means another run held the lock, not a failure
+OnFailure=ytps-alert@%n.service
 
 [Service]
 Type=oneshot
@@ -21,6 +23,7 @@ Environment=PYTHONUNBUFFERED=1
 LoadCredentialEncrypted=refresh-token:/etc/ytps/creds/refresh-token.cred
 ExecStart=/opt/ytps-venv/bin/python -m app.cli run --graph /var/lib/ytps/mine.yaml
 TimeoutStartSec=30min
+SuccessExitStatus=3
 UMask=0077
 
 # sandbox; if this systemd rejects a directive, comment it out and report it (docs/REMOTE.md)

@@ -65,6 +65,7 @@ class YouTubeAPI(Protocol):
     def my_channel(self) -> dict[str, Any]: ...
     def channels_uploads_playlist(self, channel_id: str) -> str: ...
     def playlist_items(self, playlist_id: str, max_items: int) -> list[dict[str, Any]]: ...
+    def shorts_ids(self, channel_id: str) -> set[str]: ...
     def videos(self, ids: list[str]) -> list[dict[str, Any]]: ...
     def my_playlists(self) -> list[dict[str, Any]]: ...
     def subscriptions(self) -> list[dict[str, Any]]: ...
@@ -167,6 +168,20 @@ class RealYouTube:
             ),
             limit=max_items,
         )
+
+    def shorts_ids(self, channel_id: str) -> set[str]:
+        """Ids of the channel's 50 newest Shorts, from its Shorts playlist ("UUSH" + the id after "UC"); 1 unit.
+
+        A channel with no Shorts has no such playlist: that is an empty set, not an error.
+        """
+        try:
+            request = self._svc.playlistItems().list(
+                part="contentDetails", playlistId="UUSH" + channel_id[2:], maxResults=50
+            )
+            resp = self._run(request, "playlistItems.list", READ_COST)
+        except NotFoundError:
+            return set()
+        return {it["contentDetails"]["videoId"] for it in resp.get("items", [])}
 
     def videos(self, ids: list[str]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []

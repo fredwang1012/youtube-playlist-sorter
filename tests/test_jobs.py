@@ -306,3 +306,43 @@ def test_real_runs_disabled_exits_5(gpath, yt, monkeypatch, capsys):
     out = jobs.run_now("manual", make_client=lambda: (yt, yt.meter), now=NOW)  # "Check now" on the laptop too
     assert out.status == "error" and "REAL_RUNS_DISABLED" in out.message
     assert yt.inserts == [] and runs() == []
+
+
+# --- a run that fails still leaves a record, so Activity shows it (the timer also exits non-zero) ---
+
+def failing(err):
+    def boom():
+        raise err
+    return boom
+
+
+@pytest.mark.parametrize("err,kind,words", [
+    (auth.AuthExpiredError("Google rejected the stored token"), "auth_expired", "expired or was revoked"),
+    (httplib2.ServerNotFoundError("dns"), "network", "Network unavailable"),
+    (RuntimeError("SECRET detail"), "unexpected", "Run failed: RuntimeError"),
+], ids=["auth_expired", "network_down", "unexpected"])
+def test_failed_run_leaves_a_run_record(gpath, err, kind, words):
+    out = jobs.run_now("timer", make_client=failing(err), now=NOW)
+    assert out.status == "error" and out.error is err
+    [row] = runs()
+    assert row["finished_at"] and row["summary"]["trigger"] == "timer"
+    assert row["summary"]["kind"] == kind and words in row["summary"]["error"]
+    assert "SECRET" not in json.dumps(row)  # only the fixed message, never the exception text
+
+
+def test_failure_mid_run_keeps_what_the_run_counted(gpath, yt, monkeypatch):
+    def broken(*_a, **_k):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(runner, "execute", broken)
+    out = jobs.run_now("manual", make_client=lambda: (yt, yt.meter), now=NOW)
+    [row] = runs()
+    assert out.status == "error" and row["summary"]["kind"] == "unexpected"
+    assert row["summary"]["error"] == "Run failed: RuntimeError"
+    assert row["summary"]["units_run"] == yt.meter.total > 0 and row["summary"]["trigger"] == "manual"
+
+
+def test_a_run_that_could_not_take_the_lock_leaves_no_record(gpath, yt):
+    with run_lock(settings.data_dir / "run.lock"):
+        out = jobs.run_now("timer", make_client=lambda: (yt, yt.meter), now=NOW)
+    assert out.status == "already_running" and runs() == []

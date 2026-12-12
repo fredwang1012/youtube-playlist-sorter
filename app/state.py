@@ -115,6 +115,10 @@ class State:
                 (now.isoformat(), json.dumps(summary), run_id),
             )
 
+    def run_summary(self, run_id: int) -> dict | None:
+        row = self._db.execute("SELECT summary FROM runs WHERE id = ?", (run_id,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+
     def recent_runs(self, limit: int = 20) -> list[dict]:
         """Newest first; summary is None for a run that has not finished (or died mid-run)."""
         rows = self._db.execute(

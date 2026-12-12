@@ -51,7 +51,7 @@ deploy() {
       rm -rf /opt/ytps.old
       if [ -d /opt/ytps ]; then mv /opt/ytps /opt/ytps.old; fi
       mv /opt/ytps.new /opt/ytps
-      install -m 0644 /opt/ytps/deploy/ytps.service /opt/ytps/deploy/ytps-run.service /opt/ytps/deploy/ytps-run.timer /etc/systemd/system/
+      install -m 0644 /opt/ytps/deploy/ytps.service /opt/ytps/deploy/ytps-run.service /opt/ytps/deploy/ytps-run.timer /opt/ytps/deploy/ytps-alert@.service /etc/systemd/system/
       systemctl daemon-reload
       systemctl try-restart ytps.service
     '"
