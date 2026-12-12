@@ -81,7 +81,10 @@ export interface RunSummary {
   filed?: Record<string, number>;
   already?: number;
   deferred?: number;
+  held?: number; // premieres and live streams waiting until they have aired
   errors?: string[] | number; // older rows stored a count
+  error?: string; // the run itself failed (sign-in, network, a bug); filings may be missing
+  kind?: string;
   gave_up?: string[];
   units_run?: number;
   units_today?: number;

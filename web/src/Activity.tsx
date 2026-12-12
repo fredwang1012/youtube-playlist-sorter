@@ -58,10 +58,12 @@ function Run({ run, titles }: { run: RunRow; titles: Record<string, string> }) {
         <p className="muted small">{run.finished_at ? "Finished without a summary." : "Running, or stopped before it finished."}</p>
       ) : (
         <>
+          {s.error && <p className="errors">{s.error}</p>}
           <p className="small">
             {s.new_videos ?? 0} new
             {s.already ? ` · ${s.already} already filed` : ""}
             {s.deferred ? ` · ${s.deferred} deferred` : ""}
+            {s.held ? ` · ${s.held} waiting to air` : ""}
             {units !== undefined ? ` · ${units} units` : ""}
           </p>
           {filed.length > 0 ? (

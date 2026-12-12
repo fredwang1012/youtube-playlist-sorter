@@ -328,6 +328,12 @@ then says sign-out doesn't apply. Requests from tagged devices carry no identity
 - **Schedule:** every 6 hours with up to 10 minutes of random delay, plus one catch-up run after downtime. To change
   it: `sudo systemctl edit ytps-run.timer` and override `OnCalendar=`.
 - **Run now from the VM:** `sudo systemctl start ytps-run.service`.
+- **Alerts when a scheduled run fails:** a failed run is listed in red in the Activity tab. To also get a message,
+  create an incoming webhook (Slack and Discord both work; the alert sends `{"text": ..., "content": ...}`) and
+  import its https URL as a secret: `sudo bash /opt/ytps/deploy/setup.sh secret alert-webhook`. The run unit then
+  starts `ytps-alert@ytps-run.service` whenever it fails (any exit code except 3, which means another run was
+  already going). The message names the unit and the run's error, never the URL. Test it with
+  `sudo systemctl start ytps-alert@test.service`; its log is `journalctl -u 'ytps-alert@*'`.
 - **Settings change:** edit `/etc/ytps/env`, then `sudo systemctl restart ytps`.
 - **Redeploy:** `deploy/push.sh HOST` from the laptop.
 - **YouTube access expired or revoked:** run `auth` on the laptop, then `deploy/push.sh HOST refresh-token` and

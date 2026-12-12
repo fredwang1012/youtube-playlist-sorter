@@ -1,0 +1,48 @@
+# Posts a short alert to a webhook when ytps-run.service fails; started by its OnFailure=. %i is the failed unit.
+# The webhook URL is a secret: import it with "sudo bash setup.sh secret alert-webhook" (docs/REMOTE.md). Without it
+# this unit fails too, and the failure is still in journalctl. It has no OnFailure= of its own, so it cannot loop.
+# Installed to /etc/systemd/system by deploy/push.sh.
+[Unit]
+Description=youtube-playlist-sorter alert for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ytps
+Group=ytps
+WorkingDirectory=/opt/ytps
+EnvironmentFile=/etc/ytps/env
+Environment=SECRETS_BACKEND=systemd
+Environment=DATA_DIR=/var/lib/ytps
+Environment=GRAPH_PATH=/var/lib/ytps/mine.yaml
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# only the webhook URL; the alert reads the last run's error from the state database
+LoadCredentialEncrypted=alert-webhook:/etc/ytps/creds/alert-webhook.cred
+ExecStart=/opt/ytps-venv/bin/python -m app.alert %i
+TimeoutStartSec=1min
+UMask=0077
+
+# sandbox; if this systemd rejects a directive, comment it out and report it (docs/REMOTE.md)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/ytps
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryDenyWriteExecute=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=

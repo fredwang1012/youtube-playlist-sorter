@@ -2,8 +2,8 @@
 # Prepares the VM for youtube-playlist-sorter and imports its secrets. Runs on the VM as root; see docs/REMOTE.md.
 #
 #   sudo bash setup.sh                 user ytps, directories, uv and Python 3.12, /etc/ytps/env template
-#   sudo bash setup.sh secret NAME     encrypt one secret (refresh-token or login-client-secret) from a hidden prompt,
-#                                      or from stdin when piped, into /etc/ytps/creds/NAME.cred
+#   sudo bash setup.sh secret NAME     encrypt one secret (refresh-token, login-client-secret or alert-webhook) from a
+#                                      hidden prompt, or from stdin when piped, into /etc/ytps/creds/NAME.cred
 #   sudo bash setup.sh session-key     generate a random session-key credential (signs sign-in cookies)
 #   sudo bash setup.sh check           confirm every credential decrypts and the env file is filled in
 #
@@ -116,9 +116,9 @@ import_secret() {
   need_root
   local name=${1:-} value=""
   case $name in
-    refresh-token | login-client-secret) ;;
+    refresh-token | login-client-secret | alert-webhook) ;;
     session-key) die "the session key is generated on the VM: sudo bash setup.sh session-key" ;;
-    *) die "usage: setup.sh secret refresh-token|login-client-secret" ;;
+    *) die "usage: setup.sh secret refresh-token|login-client-secret|alert-webhook" ;;
   esac
   [[ -d $CRED_DIR ]] || die "$CRED_DIR is missing; run 'sudo bash setup.sh' first"
   if [[ -t 0 ]]; then
@@ -166,6 +166,12 @@ check() {
     ok=0
   fi
   [[ -f $ETC_DIR/client_secret.json ]] || { printf 'MISSING  %s (deploy/push.sh HOST desktop-client)\n' "$ETC_DIR/client_secret.json"; ok=0; }
+  # optional: without it a failed scheduled run is only in journalctl
+  if systemd-creds decrypt --name=alert-webhook "$CRED_DIR/alert-webhook.cred" - >/dev/null 2>&1; then
+    printf 'ok       alert-webhook\n'
+  else
+    printf 'optional alert-webhook not set: failed runs send no alert\n'
+  fi
   ((ok)) || exit 1
 }
 

@@ -255,12 +255,18 @@ def run(
     sleep: Callable[[float], None] = time.sleep,
     backfill: int = 0,
     trigger: str | None = None,
+    run_id: int | None = None,
 ) -> Report:
-    """Execute one run. In a dry run `state` must be a throwaway copy. Quota used is persisted even on failure."""
+    """Execute one run. In a dry run `state` must be a throwaway copy. Quota used is persisted even on failure.
+
+    `run_id` is a runs row the caller already started (jobs.run_now starts it before sign-in); without one a real
+    run starts its own.
+    """
     day = quota_day(now)
     report = Report(dry_run=dry_run, budget=budget)
     ctx = _Ctx(yt, state, meter, now, day, report, sleep)
-    run_id = None if dry_run else state.start_run(now)
+    if not dry_run and run_id is None:
+        run_id = state.start_run(now)
     try:
         _run(ctx, graph, allow_any_playlist, fetch, backfill)
     except QuotaExceededError:
