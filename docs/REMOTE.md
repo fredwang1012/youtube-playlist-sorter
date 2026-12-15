@@ -329,11 +329,18 @@ then says sign-out doesn't apply. Requests from tagged devices carry no identity
   it: `sudo systemctl edit ytps-run.timer` and override `OnCalendar=`.
 - **Run now from the VM:** `sudo systemctl start ytps-run.service`.
 - **Alerts when a scheduled run fails:** a failed run is listed in red in the Activity tab. To also get a message,
-  create an incoming webhook (Slack and Discord both work; the alert sends `{"text": ..., "content": ...}`) and
-  import its https URL as a secret: `sudo bash /opt/ytps/deploy/setup.sh secret alert-webhook`. The run unit then
-  starts `ytps-alert@ytps-run.service` whenever it fails (any exit code except 3, which means another run was
-  already going). The message names the unit and the run's error, never the URL. Test it with
-  `sudo systemctl start ytps-alert@test.service`; its log is `journalctl -u 'ytps-alert@*'`.
+  pick one destination (storing one replaces the other):
+  - **Email (Gmail):** make a Google app password at <https://myaccount.google.com/apppasswords> (the account needs
+    2-Step Verification), then run `sudo bash /opt/ytps/deploy/setup.sh alert-email` and give it the Gmail address
+    and the app password. The alert is emailed from that account to itself over `smtp.gmail.com:465`.
+  - **Webhook:** create an incoming webhook (Slack and Discord both work; the alert sends
+    `{"text": ..., "content": ...}`) and import its https URL: `sudo bash /opt/ytps/deploy/setup.sh secret
+    alert-webhook`.
+
+  Both are stored as the encrypted `alert-webhook` credential. The run unit then starts
+  `ytps-alert@ytps-run.service` whenever it fails (any exit code except 3, which means another run was already
+  going). The message names the unit and the run's error, never the URL, the address or the app password. Test it
+  with `sudo systemctl start ytps-alert@test.service`; its log is `journalctl -u 'ytps-alert@*'`.
 - **Settings change:** edit `/etc/ytps/env`, then `sudo systemctl restart ytps`.
 - **Redeploy:** `deploy/push.sh HOST` from the laptop.
 - **YouTube access expired or revoked:** run `auth` on the laptop, then `deploy/push.sh HOST refresh-token` and

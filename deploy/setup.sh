@@ -4,6 +4,8 @@
 #   sudo bash setup.sh                 user ytps, directories, uv and Python 3.12, /etc/ytps/env template
 #   sudo bash setup.sh secret NAME     encrypt one secret (refresh-token, login-client-secret or alert-webhook) from a
 #                                      hidden prompt, or from stdin when piped, into /etc/ytps/creds/NAME.cred
+#   sudo bash setup.sh alert-email     email failed-run alerts from a Gmail account to itself: asks for the address and
+#                                      a Google app password, and saves them as the alert-webhook credential
 #   sudo bash setup.sh session-key     generate a random session-key credential (signs sign-in cookies)
 #   sudo bash setup.sh check           confirm every credential decrypts and the env file is filled in
 #
@@ -136,6 +138,30 @@ import_secret() {
   printf 'Saved %s (encrypted). Restart to use it: sudo systemctl restart ytps\n' "$name"
 }
 
+import_alert_email() {
+  need_root
+  local address="" value=""
+  [[ -d $CRED_DIR ]] || die "$CRED_DIR is missing; run 'sudo bash setup.sh' first"
+  if [[ -t 0 ]]; then
+    read -rp "Gmail address that sends and receives the alerts: " address
+    read -rsp "Google app password for it (input hidden), then press Enter: " value
+    printf '\n' >&2
+  else
+    IFS= read -r address || true # piped: the address on line 1, the app password on line 2
+    IFS= read -r value || true   # maybe without a final newline; an empty one is refused below
+  fi
+  address=${address//[$'\r\n\t ']/}
+  value=${value//[$'\r\n\t ']/} # Google shows app passwords in groups of four
+  [[ $address == ?*@?*.?* && $address != *:* ]] || die "that is not an email address; nothing saved"
+  [[ -n $value ]] || die "empty app password; nothing saved"
+  # app/alert.py reads this form of the alert-webhook credential as "email it", not "post it"
+  printf 'gmail:%s:%s' "$address" "$value" | systemd-creds encrypt --name=alert-webhook - "$CRED_DIR/alert-webhook.cred.new"
+  value=""
+  chmod 0600 "$CRED_DIR/alert-webhook.cred.new"
+  mv -f "$CRED_DIR/alert-webhook.cred.new" "$CRED_DIR/alert-webhook.cred"
+  printf 'Saved the alert email login (encrypted). Test it: sudo systemctl start ytps-alert@test.service\n'
+}
+
 new_session_key() {
   need_root
   [[ -d $CRED_DIR ]] || die "$CRED_DIR is missing; run 'sudo bash setup.sh' first"
@@ -170,7 +196,7 @@ check() {
   if systemd-creds decrypt --name=alert-webhook "$CRED_DIR/alert-webhook.cred" - >/dev/null 2>&1; then
     printf 'ok       alert-webhook\n'
   else
-    printf 'optional alert-webhook not set: failed runs send no alert\n'
+    printf 'optional alert-webhook not set: failed runs send no alert (setup.sh alert-email, or secret alert-webhook)\n'
   fi
   ((ok)) || exit 1
 }
@@ -178,7 +204,8 @@ check() {
 case ${1:-install} in
   install) install_all ;;
   secret) import_secret "${2:-}" ;;
+  alert-email) import_alert_email ;;
   session-key) new_session_key ;;
   check) check ;;
-  *) die "usage: setup.sh [install | secret NAME | session-key | check]" ;;
+  *) die "usage: setup.sh [install | secret NAME | alert-email | session-key | check]" ;;
 esac
