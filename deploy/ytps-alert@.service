@@ -1,6 +1,8 @@
-# Posts a short alert to a webhook when ytps-run.service fails; started by its OnFailure=. %i is the failed unit.
-# The webhook URL is a secret: import it with "sudo bash setup.sh secret alert-webhook" (docs/REMOTE.md). Without it
-# this unit fails too, and the failure is still in journalctl. It has no OnFailure= of its own, so it cannot loop.
+# Sends a short alert when ytps-run.service fails; started by its OnFailure=. %i is the failed unit.
+# Where it goes is one secret, the alert-webhook credential: a Gmail login stored with "sudo bash setup.sh alert-email"
+# (the alert is emailed from that account to itself), or a webhook URL stored with "sudo bash setup.sh secret
+# alert-webhook" (docs/REMOTE.md). Without it this unit fails too, and the failure is still in journalctl. It has no
+# OnFailure= of its own, so it cannot loop.
 # Installed to /etc/systemd/system by deploy/push.sh.
 [Unit]
 Description=youtube-playlist-sorter alert for %i
@@ -18,7 +20,7 @@ Environment=DATA_DIR=/var/lib/ytps
 Environment=GRAPH_PATH=/var/lib/ytps/mine.yaml
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
-# only the webhook URL; the alert reads the last run's error from the state database
+# only the alert destination; the alert reads the last run's error from the state database
 LoadCredentialEncrypted=alert-webhook:/etc/ytps/creds/alert-webhook.cred
 ExecStart=/opt/ytps-venv/bin/python -m app.alert %i
 TimeoutStartSec=1min

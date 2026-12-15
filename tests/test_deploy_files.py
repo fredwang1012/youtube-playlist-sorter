@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from app import alert as alert_module
 from app import auth
 from app.config import Settings
 from app.web import auth as web_auth
@@ -207,6 +208,19 @@ def test_alert_unit_posts_from_a_credential():
     assert service["ExecStart"] == ["/opt/ytps-venv/bin/python -m app.alert %i"]
     assert "OnFailure" not in alert["Unit"]  # an alert that fails does not alert about itself
     assert "alert-webhook" in text("setup.sh")  # imported like the other secrets, on stdin
+
+
+def test_alert_email_is_stored_as_the_alert_credential_on_stdin():
+    script = text("setup.sh")
+    assert "\n  alert-email) import_alert_email ;;\n" in script
+    block = script.split("import_alert_email() {", 1)[1].split("\n}\n", 1)[0]
+    assert re.search(r"read -rs", block)  # the app password prompt is hidden
+    # app/alert.py reads "gmail:ADDRESS:APP_PASSWORD"; it reaches systemd-creds on stdin, never on a command line
+    assert alert_module.EMAIL_PREFIX == "gmail:"
+    assert re.search(r"printf 'gmail:%s:%s' \"\$address\" \"\$value\" \| systemd-creds encrypt "
+                     r"--name=alert-webhook - \"\$CRED_DIR/alert-webhook\.cred\.new\"", block)
+    assert "alert-email" in text("ytps-alert@.service") and "setup.sh alert-email" in (
+        DEPLOY.parent / "docs" / "REMOTE.md").read_text(encoding="utf-8")
 
 
 def test_push_installs_every_unit():
