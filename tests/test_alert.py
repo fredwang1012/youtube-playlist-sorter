@@ -74,7 +74,8 @@ def test_only_https_webhooks_are_used(monkeypatch, posted, capsys):
 # --- the Gmail form of the secret: gmail:ADDRESS:APP_PASSWORD ---
 
 ADDRESS = "owner@example.test"
-APP_PASSWORD = "abcdefghijklmnop"
+GROUPS = ("abcd", "efgh", "ijkl", "mnop")  # a made-up stand-in: Google shows an app password as four groups
+APP_PASSWORD = "".join(GROUPS)
 
 
 class FakeSMTP:
@@ -131,7 +132,7 @@ def test_gmail_secret_emails_the_owner_and_posts_nothing(monkeypatch, posted, ca
 
 
 def test_gmail_app_password_may_be_pasted_with_spaces(monkeypatch):
-    gmail(monkeypatch, f"gmail:{ADDRESS}:abcd efgh ijkl mnop")
+    gmail(monkeypatch, f"gmail:{ADDRESS}:{' '.join(GROUPS)}")
     assert alert.main(["ytps-run.service"], smtp_factory=FakeSMTP) == 0
     assert FakeSMTP.instances[0].login_args == (ADDRESS, APP_PASSWORD)
 
