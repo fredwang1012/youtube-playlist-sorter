@@ -3,8 +3,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   addEdge,
-  applyEdgeChanges,
-  applyNodeChanges,
   Background,
   Controls,
   Handle,
@@ -15,11 +13,11 @@ import {
   useReactFlow,
   type Connection,
   type Edge,
-  type EdgeChange,
-  type NodeChange,
+  type EdgeChangeset,
+  type NodeChangeset,
   type NodeProps,
 } from "@xyflow/react";
-import "@xyflow/react/dist/style.css";
+import "@xyflow/react/style.css";
 import { api, type Playlist } from "./api";
 import {
   FIELD_CHOICES,
@@ -37,6 +35,8 @@ import {
 type Sheet = "add" | "node" | "settings" | "result" | null;
 
 const TOAST_MS = 2000; // a little longer than the 1.8 s fade
+// React Flow 13 reads a bare number as pixels. 8% of each side is what the old `padding: 0.2` came to.
+const FIT = { padding: "8%", maxZoom: 1 } as const;
 
 interface Result {
   title: string;
@@ -133,7 +133,7 @@ function Editor({ active }: { active: boolean }) {
       setDirty(false);
       setBadNodes(new Set());
       setLoaded(true);
-      requestAnimationFrame(() => flow.fitView({ padding: 0.2, maxZoom: 1 }));
+      requestAnimationFrame(() => flow.fitView(FIT));
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
     }
@@ -160,7 +160,7 @@ function Editor({ active }: { active: boolean }) {
   }, [savedToast, result]);
 
   useEffect(() => {
-    if (active && loaded) requestAnimationFrame(() => flow.fitView({ padding: 0.2, maxZoom: 1 }));
+    if (active && loaded) requestAnimationFrame(() => flow.fitView(FIT));
     // only when the tab is shown again; refitting on every edit would fight the user
   }, [active]);
 
@@ -169,17 +169,18 @@ function Editor({ active }: { active: boolean }) {
     [nodes, badNodes],
   );
 
-  const onNodesChange = useCallback((changes: NodeChange<RuleNode>[]) => {
-    setNodes((ns) => applyNodeChanges(changes, ns));
-    if (changes.some((c) => c.type === "position" || c.type === "remove" || c.type === "add" || c.type === "replace")) {
+  const onNodesChange = useCallback((changes: NodeChangeset<RuleNode>) => {
+    setNodes((ns) => changes.applyTo(ns));
+    const list = changes.toArray();
+    if (list.some((c) => c.type === "position" || c.type === "remove" || c.type === "add" || c.type === "replace")) {
       setDirty(true);
     }
-    for (const c of changes) if (c.type === "remove") setSelected((s) => (s === c.id ? null : s));
+    for (const c of list) if (c.type === "remove") setSelected((s) => (s === c.id ? null : s));
   }, []);
 
-  const onEdgesChange = useCallback((changes: EdgeChange[]) => {
-    setEdges((es) => applyEdgeChanges(changes, es));
-    if (changes.some((c) => c.type === "remove" || c.type === "add")) setDirty(true);
+  const onEdgesChange = useCallback((changes: EdgeChangeset) => {
+    setEdges((es) => changes.applyTo(es));
+    if (changes.toArray().some((c) => c.type === "remove" || c.type === "add")) setDirty(true);
   }, []);
 
   const typeOf = useCallback((id: string) => nodes.find((n) => n.id === id)?.data.type ?? "", [nodes]);
