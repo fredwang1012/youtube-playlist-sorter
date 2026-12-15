@@ -1,5 +1,6 @@
 # Weekly Dependabot pull requests. Minor and patch bumps come grouped in one PR
 # per ecosystem and merge on their own once CI passes (dependabot-auto-merge.yml).
+# The React packages always travel together in their own PR.
 # Major bumps arrive as separate PRs and wait for a manual review.
 version: 2
 updates:
@@ -15,6 +16,10 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # react and react-dom pin each other's exact version, so a bump of one
+      # without the other can never install. Keep all four in one PR, majors included.
+      react:
+        patterns: ["react", "react-dom", "@types/react", "@types/react-dom"]
       minor-and-patch:
         update-types: [minor, patch]
   - package-ecosystem: github-actions
