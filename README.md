@@ -153,6 +153,7 @@ per Pacific day and stops inserting before the budget (default 8000), so a bad d
 | `subscriptions.list` | 1 unit per page of 50, cached for 24 hours |
 | `channels.list` + `playlistItems.list` (uploads fallback, per channel) | 2 units |
 | `playlistItems.list` (check after a crash) | 1 unit |
+| `playlistItems.list` (a channel's Shorts list, only when the graph has a Shorts filter) | 1 unit per channel with a new video of 3 minutes or less |
 | `playlistItems.insert` | 50 units |
 
 A worked day: 150 subscriptions, about 60 new uploads, 25 of them match a rule.
@@ -160,8 +161,9 @@ A worked day: 150 subscriptions, about 60 new uploads, 25 of them match a rule.
 - my playlists: 1
 - subscriptions, 3 pages: 3
 - `videos.list`, 60 videos in 2 batches: 2
+- Shorts lists, if a Shorts filter is in the graph and 10 channels posted something short: 10
 - 25 inserts at 50 each: 1250
-- Total: about 1256 units, well under 8000.
+- Total: about 1266 units, well under 8000.
 
 At the default budget the cap is 160 inserts a day. Filings over the cap wait in a queue and go in the next day. The
 run summary shows the units used this run and today.
