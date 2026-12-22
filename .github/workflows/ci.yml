@@ -35,6 +35,22 @@ jobs:
       - run: uv sync --frozen
       - run: uv run pytest -q
 
+  python-audit:
+    name: Python audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.5"
+          python-version: "3.12"
+      # Runtime dependencies only, matching the web job's npm audit --omit=dev
+      - name: Audit runtime dependencies
+        run: |
+          uv export --frozen --no-dev --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
+          uvx pip-audit@2.10.1 -r "$RUNNER_TEMP/requirements.txt" --require-hashes --disable-pip --progress-spinner off
+
   web:
     name: Web
     runs-on: ubuntu-latest
