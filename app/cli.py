@@ -1,4 +1,4 @@
-"""Command line entry: python -m app.cli <auth|whoami|playlists|channels|run|preview|serve>."""
+"""Command line entry: python -m app.cli <auth|whoami|playlists|channels|run|preview|serve|snapshots|restore>."""
 import argparse
 import sys
 from datetime import datetime, timezone
@@ -7,10 +7,11 @@ from pathlib import Path
 import httplib2
 from google.auth.exceptions import TransportError
 
-from app import auth, jobs
+from app import auth, jobs, snapshots
 from app import run as runner
 from app.config import settings
 from app.graph import GraphError, NotImplementedInThisVersion, load_graph
+from app.lock import AlreadyRunning, run_lock
 from app.state import State
 from app.youtube import QuotaMeter, RealYouTube, YouTubeError
 
@@ -137,9 +138,64 @@ def cmd_serve(_: argparse.Namespace) -> int:
     return 0
 
 
+def _item_line(item: snapshots.Item) -> str:
+    return f"  {item.video_id}  added {item.added_at[:10]}  {item.channel}: {item.title}"
+
+
+def cmd_snapshots(args: argparse.Namespace) -> int:
+    """List the saved snapshots, or print one with --snapshot ID. Reads the state database only."""
+    state = State()
+    try:
+        if args.snapshot is not None:
+            snap = snapshots.load(state, args.snapshot)
+            print(f"Snapshot {snap.id} of {snap.playlist_id}, taken {snap.taken_at} ({snap.reason}), "
+                  f"{len(snap.items)} items:")
+            print(*map(_item_line, snap.items), sep="\n")
+            return 0
+        rows = state.snapshots()
+    finally:
+        state.close()
+    if not rows:
+        print("No snapshots yet. One is saved each time the sorter is about to change a playlist.")
+    for r in rows:
+        print(f"{r['id']:>4}  {r['taken_at']}  {r['playlist_id']}  {r['count']} items  before a {r['reason']}")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    """Make a playlist match a snapshot again; a dry run unless --apply."""
+    now = datetime.now(timezone.utc)
+    state = State()
+    try:
+        with run_lock(settings.data_dir / "run.lock"):  # never while a run is filing
+            yt, _meter = _client()
+            result = snapshots.restore(yt, state, now, args.snapshot, args.apply, settings.tick_quota_ceiling)
+    except AlreadyRunning:
+        print("A run is in progress; try again in a minute.", file=sys.stderr)
+        return 3
+    finally:
+        state.close()
+    snap = result.snapshot
+    print(f"Snapshot {snap.id} of {snap.playlist_id}, taken {snap.taken_at}: {len(snap.items)} items.")
+    print(f"Added since then, to remove ({len(result.remove)}):")
+    print(*map(_item_line, result.remove), sep="\n")
+    print(f"Removed since then, to add back ({len(result.add)}):")
+    print(*map(_item_line, result.add), sep="\n")
+    if not args.apply:
+        print("Nothing was changed. Run again with --apply to do it (50 quota units per video).")
+        return 0
+    print(f"Removed {result.removed}, added {result.added}.")
+    for err in result.errors:
+        print(f"  {err}")
+    if result.stopped:
+        print(f"Stopped early: {result.stopped}")
+        return 1
+    return 0
+
+
 COMMANDS = {
     "auth": cmd_auth, "whoami": cmd_whoami, "playlists": cmd_playlists, "channels": cmd_channels,
-    "run": cmd_run, "preview": cmd_preview, "serve": cmd_serve,
+    "run": cmd_run, "preview": cmd_preview, "serve": cmd_serve, "snapshots": cmd_snapshots, "restore": cmd_restore,
 }
 AUTH_EXPIRED = (
     "Google sign-in expired or was revoked - run: py -3.12 -m uv run python -m app.cli auth "
@@ -162,7 +218,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="run: read-only preview, writes nothing")
     parser.add_argument("--node", help="preview: node id to test")
     parser.add_argument("--backfill", type=int, default=None, help="newest videos to take from a channel on its first run")
+    parser.add_argument("--snapshot", type=int, help="snapshots: print this one; restore: the snapshot to go back to")
+    parser.add_argument("--apply", action="store_true", help="restore: really change the playlist")
     args = parser.parse_args(argv)
+    if args.command == "restore" and args.snapshot is None:
+        parser.error("--snapshot is required")
     if args.command in ("run", "preview") and not args.graph:
         parser.error("--graph is required")
     if args.command == "preview" and not args.node:
@@ -177,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
     except NotImplementedInThisVersion as err:
         print(f"Error: {err}", file=sys.stderr)
         return 1
-    except (auth.AuthError, YouTubeError) as err:
+    except (auth.AuthError, YouTubeError, snapshots.SnapshotError) as err:
         print(f"Error: {err}", file=sys.stderr)
         return 1
     except (TransportError, httplib2.ServerNotFoundError, OSError):  # OSError covers timeouts and resets

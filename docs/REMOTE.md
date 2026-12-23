@@ -328,6 +328,13 @@ then says sign-out doesn't apply. Requests from tagged devices carry no identity
 - **Schedule:** every 6 hours with up to 10 minutes of random delay, plus one catch-up run after downtime. To change
   it: `sudo systemctl edit ytps-run.timer` and override `OnCalendar=`.
 - **Run now from the VM:** `sudo systemctl start ytps-run.service`.
+- **Undo a bad change:** the playlist's items are saved before every change. `snapshots` and `restore` (see the
+  README) run as the service user with the run's environment, for example
+  `sudo systemd-run --wait --pipe --collect -p User=ytps -p WorkingDirectory=/opt/ytps -p EnvironmentFile=/etc/ytps/env
+  -p LoadCredentialEncrypted=refresh-token:/etc/ytps/creds/refresh-token.cred -E SECRETS_BACKEND=systemd
+  -E DATA_DIR=/var/lib/ytps -E CLIENT_SECRET_PATH=/etc/ytps/client_secret.json /opt/ytps-venv/bin/python -m app.cli
+  restore --snapshot ID` (add `--apply` once the plan looks right). Stop the timer first if runs are the problem:
+  `sudo systemctl stop ytps-run.timer`.
 - **Alerts when a scheduled run fails:** a failed run is listed in red in the Activity tab. To also get a message,
   pick one destination (storing one replaces the other):
   - **Email (Gmail):** make a Google app password at <https://myaccount.google.com/apppasswords> (the account needs

@@ -1,6 +1,7 @@
 """The daily run: detect new uploads, run them through the graph, insert matches into playlists within the quota budget.
 
-Only playlistItems.insert writes to YouTube. A video is marked seen once all its filings were attempted; videos cut
+Only playlistItems.insert writes to YouTube, and a playlist's items are saved as a snapshot (app.snapshots) before
+the run's first insert into it. A video is marked seen once all its filings were attempted; videos cut
 short by the budget, a rate limit or a quota error stay unseen and are picked up by the next run. A dry run reads
 from a throwaway copy of the state and never inserts.
 """
@@ -12,6 +13,7 @@ from datetime import datetime, timedelta
 from typing import Callable
 from zoneinfo import ZoneInfo
 
+from app import snapshots
 from app.detect import Detection, Video, detect_new
 from app.graph import Graph, RunResult, execute, required_channels
 from app.rss import Fetcher, fetch_url
@@ -147,6 +149,8 @@ class _Ctx:
         self.report, self.sleep = report, sleep
         self.flushed = 0
         self.stop = False  # quota error: nothing more can be sent this run
+        self.snapshotted: set[str] = set()  # playlists saved this run, before their first insert
+        self.snapshot_failed: set[str] = set()  # playlists that could not be saved: nothing is added to them
 
     def used(self) -> int:
         return self.state.quota_used(self.day) + self.meter.total - self.flushed
@@ -177,6 +181,27 @@ class _Ctx:
                 if not self.report.dry_run:
                     self.flush()
 
+    def snapshot(self, pid: str) -> bool:
+        """Save the playlist's items before this run's first insert into it. False: it failed, so do not insert."""
+        if pid in self.snapshotted:
+            return True
+        if pid in self.snapshot_failed:
+            return False
+        try:
+            raw = self.call(lambda: self.yt.queue_items(pid), READ_COST)
+        except _Defer:
+            raise
+        except Exception as err:
+            self.snapshot_failed.add(pid)
+            self.report.errors.append(
+                f"could not save a snapshot of {self.report.titles.get(pid, pid)} ({type(err).__name__}); "
+                "nothing was added to it this run, will retry next run"
+            )
+            return False
+        snapshots.take(self.state, pid, snapshots.items_from_raw(raw), self.now, "run")
+        self.snapshotted.add(pid)
+        return True
+
     def file(self, video_id: str, channel_id: str, pid: str) -> tuple[str, str]:
         """Put one video into one playlist. Returns (status, message): done, queued (still pending), failed or full."""
         st, rep, now = self.state, self.report, self.now
@@ -203,6 +228,10 @@ class _Ctx:
                     rep.already += 1
                     return "done", ""
                 st.clear_attempts(video_id, pid)
+
+            if not self.snapshot(pid):
+                st.queue_pending(video_id, pid, channel_id, now, "deferred")
+                return "queued", ""
 
             def attempt() -> None:
                 st.begin_attempt(video_id, pid, channel_id, now)  # written before the insert is sent

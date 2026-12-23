@@ -76,6 +76,8 @@ py -3.12 -m uv run python -m app.cli playlists        # your playlist ids and ti
 py -3.12 -m uv run python -m app.cli channels         # channel ids of your subscriptions
 py -3.12 -m uv run python -m app.cli run --graph graphs\mine.yaml [--dry-run] [--backfill N]
 py -3.12 -m uv run python -m app.cli preview --graph graphs\mine.yaml --node <node id>
+py -3.12 -m uv run python -m app.cli snapshots [--snapshot ID]        # saved playlist states, or the items of one
+py -3.12 -m uv run python -m app.cli restore --snapshot ID [--apply]  # put a playlist back to a saved state
 ```
 
 ## Writing a graph
@@ -178,8 +180,16 @@ run summary shows the units used this run and today.
 
 ## Safety
 
-- **Insert-only.** The only write the tool makes is `playlistItems.insert`. It never deletes or edits videos,
-  playlists or subscriptions, and never calls `search.list`.
+- **Insert-only runs.** The only write a run makes is `playlistItems.insert`. It never edits videos, playlists or
+  subscriptions, and never calls `search.list`. Items are deleted in two places only: a tick in the Queue tab (the
+  saved queue playlist only) and `restore`, which you start yourself.
+- **A snapshot before every change.** Just before a run adds to a playlist, a tick removes from the queue or a
+  restore starts, the playlist's item list is saved in the state database (the newest 100 per playlist; an unchanged
+  playlist is not saved twice). It costs 1 quota unit per 50 items for a run and nothing for a tick. If a run cannot
+  save one, it adds nothing to that playlist and tries again next run. `snapshots` lists them. `restore --snapshot
+  ID` shows what was added and removed since, and with `--apply` removes the added items and adds the removed
+  videos back (50 units each, stopping at `TICK_QUOTA_CEILING`; run it again to continue). Added-back videos go to
+  the end of the playlist: YouTube does not let the old position or added date be restored.
 - **Only playlists you named.** It writes only to playlists that are destinations in your graph and owned by the
   signed-in account. A foreign playlist id stops the run before any work. `allow_any_playlist` (default false)
   overrides that.
