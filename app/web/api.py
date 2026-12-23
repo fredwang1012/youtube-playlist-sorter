@@ -242,6 +242,7 @@ def build_router(cfg: Settings, deps: "Deps") -> APIRouter:
             report = runner.run(
                 graph, yt, state, meter, deps.now(), cfg.daily_quota_budget,
                 allow_any_playlist=cfg.allow_any_playlist, dry_run=True, fetch=deps.fetch,
+                max_filed=cfg.max_filed_per_run,
             )
         except NotImplementedInThisVersion as err:
             return JSONResponse({"errors": [str(err)]}, 422)

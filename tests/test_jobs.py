@@ -10,7 +10,7 @@ from app import auth, cli, jobs, run as runner
 from app.config import settings
 from app.lock import run_lock
 from app.state import State
-from tests.test_detect import CH
+from tests.test_detect import CH, KNOWN_SINCE
 from tests.test_run import NOW, PL1, FakeYT, fetcher
 
 
@@ -45,7 +45,7 @@ def gpath(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "graph_path", path)
     monkeypatch.setattr(runner, "fetch_url", fetcher(["v1"]))
     s = State()
-    s.mark_channel_known(CH, NOW)  # not a first run: the feed entry is new and gets filed
+    s.mark_channel_known(CH, KNOWN_SINCE)  # not a first run: the feed entry is new and gets filed
     s.close()
     return path
 

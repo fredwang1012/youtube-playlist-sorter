@@ -58,7 +58,15 @@ Do publish the app (step 6). An app left in **Testing** has refresh tokens that 
 job would stop every week until you ran `auth` again.
 
 Other settings come from the environment or a `.env` file at the repo root: `DAILY_QUOTA_BUDGET` (default 8000),
-`ALLOW_ANY_PLAYLIST` (default false), `DATA_DIR` and `CLIENT_SECRET_PATH`.
+`MAX_FILED_PER_RUN` (default 25, see below), `ALLOW_ANY_PLAYLIST` (default false), `DATA_DIR` and
+`CLIENT_SECRET_PATH`.
+
+Two rules keep a run from flooding a playlist. A channel that is already known only files uploads from after its
+first run (with one day of slack for a slow feed): an older upload that turns up unseen, for example when the feed
+fails and the longer uploads list is read instead, is marked seen and counted as "Ignored" in the run's output.
+And one run files at most `MAX_FILED_PER_RUN` newly found videos: when more turn up at once it files the newest,
+skips the rest for good, lists their ids in the run's errors and exits 6, so the failure alert goes out. Add
+skipped videos by hand if they were wanted; `MAX_FILED_PER_RUN=0` turns the limit off.
 
 ## Commands
 
@@ -211,7 +219,8 @@ schtasks /Delete /TN "YouTube Playlist Sorter" /F
 Exit codes: 0 success, 1 error or invalid graph, 2 Google sign-in expired or revoked (run `auth`), 3 another run is
 already in progress (real runs take a lock on `data/run.lock`; dry runs and `preview` do not), 4 network unavailable
 (try again later; anything already filed stays recorded and queued filings are kept), 5 real runs are turned off on
-this machine (`REAL_RUNS_DISABLED=true`, see below).
+this machine (`REAL_RUNS_DISABLED=true`, see below), 6 the run filed the newest `MAX_FILED_PER_RUN` videos and
+skipped the rest because too many turned up at once.
 
 Read the log with `Get-Content data\run.log -Tail 40` in PowerShell. If it says Google sign-in expired or was
 revoked, run `auth` again.

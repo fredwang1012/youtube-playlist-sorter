@@ -10,7 +10,7 @@ from app.run import quota_day
 from app.state import State
 from app.youtube import DELETE_COST, NotFoundError, QuotaMeter, RealYouTube
 from tests.test_auth import FakeService, http_error
-from tests.test_detect import CH
+from tests.test_detect import CH, KNOWN_SINCE
 from tests.test_run import DAY, NOW, PL1, FakeYT, go, graph
 
 PLA = "PLaaaaaaaaaaA"
@@ -275,7 +275,7 @@ def test_tick_respects_ceiling(state):
 
 
 def test_inserts_still_stop_at_budget(state):
-    state.mark_channel_known(CH, NOW)
+    state.mark_channel_known(CH, KNOWN_SINCE)
     state.add_quota(DAY, 7990)  # ticks would still have headroom; inserts do not
     yt = FakeYT()
     r = go(graph(), yt, state, ["v1"], budget=8000)

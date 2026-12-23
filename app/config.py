@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     # lives outside the repo so the secret can never be committed
     client_secret_path: Path = Path("~/.config/youtube-playlist-sorter/client_secret.json")
     daily_quota_budget: int = 8000
+    # A run files at most this many newly found videos (the newest) and skips the rest for good; 0 means no limit.
+    # A normal run finds a handful, so more than this at once means something is wrong, or a long pause.
+    max_filed_per_run: int = 25
     allow_any_playlist: bool = False
 
     # server

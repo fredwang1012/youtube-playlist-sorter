@@ -30,8 +30,9 @@ def setup(monkeypatch):
     yt = ExampleYT(owned=[PL])
     monkeypatch.setattr(cli, "_client", lambda: (yt, yt.meter))
     feeds = {CH1: ["r1", "r2", "x1", "s1"], CH2: []}
+    # r3 is uploaded after the first run; a known channel files nothing older than its first run
     monkeypatch.setattr(runner, "fetch_url", lambda url: feed_xml(*next(
-        (c, ids) for c, ids in feeds.items() if c in url)))
+        (c, ids) for c, ids in feeds.items() if c in url), published={"r3": datetime.now(timezone.utc).isoformat()}))
     yt.feeds = feeds
     return yt
 

@@ -15,12 +15,17 @@ FIXTURE = Path(__file__).parent / "fixtures" / "channel_feed.xml"
 CH = "UCaaaaaaaaaaaaaaaaaaaaaa"
 UPLOADS = "UU" + CH[2:]
 NOW = datetime(2026, 10, 30, 9, 0, tzinfo=timezone.utc)
+# when the tests' already-known channels had their first run: before every upload date the fixtures use, because a
+# known channel only files uploads from after its first run
+KNOWN_SINCE = datetime(2026, 10, 1, tzinfo=timezone.utc)
 
 
-def feed_xml(ch, ids):
+def feed_xml(ch, ids, published=None):
+    """published: video id -> ISO time; ids not in it get a day in mid October 2026."""
+    published = published or {}
     entries = "".join(
         f"<entry><yt:videoId>{v}</yt:videoId><yt:channelId>{ch}</yt:channelId><title>t {v}</title>"
-        f"<published>2026-10-{10 + n:02d}T00:00:00+00:00</published></entry>"
+        f"<published>{published.get(v, f'2026-10-{10 + n:02d}T00:00:00+00:00')}</published></entry>"
         for n, v in enumerate(ids)
     )
     ns = 'xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom"'
@@ -39,8 +44,9 @@ def video_item(vid, ch=CH, duration="PT10M", live="none"):
 class FakeYT:
     """Records calls; videos.list answers every id except those starting with 'gone'."""
 
-    def __init__(self, uploads=None, durations=None, shorts=None):
+    def __init__(self, uploads=None, durations=None, shorts=None, published=None):
         self.uploads = uploads or {}
+        self.published = published or {}  # video id -> ISO upload time; a day in mid October 2026 when absent
         self.durations = durations or {}  # video id -> ISO duration; PT10M when absent
         self.shorts = shorts or {}  # channel id -> the ids in its Shorts list, or an exception to raise
         self.calls = []
@@ -52,7 +58,8 @@ class FakeYT:
     def playlist_items(self, playlist_id, max_items):
         self.calls.append(("playlist_items", playlist_id, max_items))
         return [
-            {"snippet": {"title": f"t {v}", "publishedAt": f"2026-10-{10 + n % 15:02d}T00:00:00+00:00"},
+            {"snippet": {"title": f"t {v}",
+                         "publishedAt": self.published.get(v, f"2026-10-{10 + n % 15:02d}T00:00:00+00:00")},
              "contentDetails": {"videoId": v}}
             for n, v in enumerate(self.uploads[playlist_id][:max_items])
         ]
@@ -86,8 +93,8 @@ def feed_fetcher(feeds):
     return fetch
 
 
-def run(state, yt, feeds, **kw):
-    return detect_new(list(feeds), yt, state, lambda: NOW, feed_fetcher(feeds), **kw)
+def run(state, yt, feeds, now=NOW, **kw):
+    return detect_new(list(feeds), yt, state, lambda: now, feed_fetcher(feeds), **kw)
 
 
 # --- rss ---
@@ -188,7 +195,7 @@ def test_length_alone_does_not_make_a_short(duration, live):
 
 
 def test_two_minute_horizontal_video_is_not_a_short(state):
-    state.mark_channel_known(CH, NOW)
+    state.mark_channel_known(CH, KNOWN_SINCE)
     yt = FakeYT(durations={"v1": "PT2M", "s1": "PT50S", "long": "PT10M"}, shorts={CH: {"s1"}})
     out = run(state, yt, {CH: feed_xml(CH, ["v1", "s1", "long"])}, need_shorts=True)
     assert {v.video_id: v.is_short for v in out.videos} == {"v1": False, "s1": True, "long": False}
@@ -197,7 +204,7 @@ def test_two_minute_horizontal_video_is_not_a_short(state):
 
 
 def test_shorts_list_is_not_read_when_no_node_needs_it(state):
-    state.mark_channel_known(CH, NOW)
+    state.mark_channel_known(CH, KNOWN_SINCE)
     yt = FakeYT(durations={"s1": "PT50S"}, shorts={CH: {"s1"}})
     out = run(state, yt, {CH: feed_xml(CH, ["s1"])})
     assert [c for c in yt.calls if c[0] == "shorts"] == [] and out.videos[0].is_short is False
@@ -206,14 +213,14 @@ def test_shorts_list_is_not_read_when_no_node_needs_it(state):
 def test_shorts_list_is_only_read_for_channels_with_short_videos(state):
     other = "UCbbbbbbbbbbbbbbbbbbbbbb"
     for c in (CH, other):
-        state.mark_channel_known(c, NOW)
+        state.mark_channel_known(c, KNOWN_SINCE)
     yt = FakeYT(durations={"s1": "PT50S"}, shorts={CH: {"s1"}})
     run(state, yt, {CH: feed_xml(CH, ["s1"]), other: feed_xml(other, ["long"])}, need_shorts=True)
     assert [c for c in yt.calls if c[0] == "shorts"] == [("shorts", CH)]
 
 
 def test_unreadable_shorts_list_falls_back_to_one_minute(state):
-    state.mark_channel_known(CH, NOW)
+    state.mark_channel_known(CH, KNOWN_SINCE)
     yt = FakeYT(durations={"v1": "PT2M", "s1": "PT50S"}, shorts={CH: ForbiddenError("no")})
     out = run(state, yt, {CH: feed_xml(CH, ["v1", "s1"])}, need_shorts=True)
     assert {v.video_id: v.is_short for v in out.videos} == {"v1": False, "s1": True}
@@ -222,7 +229,7 @@ def test_unreadable_shorts_list_falls_back_to_one_minute(state):
 
 @pytest.mark.parametrize("err", [QuotaExceededError("q"), RateLimitedError("r")])
 def test_quota_and_rate_errors_on_the_shorts_list_propagate(state, err):
-    state.mark_channel_known(CH, NOW)
+    state.mark_channel_known(CH, KNOWN_SINCE)
     yt = FakeYT(durations={"s1": "PT50S"}, shorts={CH: err})
     with pytest.raises(type(err)):
         run(state, yt, {CH: feed_xml(CH, ["s1"])}, need_shorts=True)
@@ -301,7 +308,7 @@ def test_first_run_backfill_returns_newest_n(state):
 
 
 def test_second_run_returns_only_new_and_dedupes(state):
-    run(state, FakeYT(), {CH: FIXTURE.read_bytes()})
+    run(state, FakeYT(), {CH: FIXTURE.read_bytes()}, now=KNOWN_SINCE)
     feed = feed_xml(CH, ["new1", "vid00000001", "vid00000002"])
     out = run(state, FakeYT(), {CH: feed})
     assert [v.video_id for v in out.videos] == ["new1"]
@@ -313,7 +320,7 @@ def test_second_run_returns_only_new_and_dedupes(state):
 def test_enrichment_is_one_request_across_channels(state):
     chans = [f"UC{c}" * 3 for c in "bcd"]
     for c in chans:
-        state.mark_channel_known(c, NOW)
+        state.mark_channel_known(c, KNOWN_SINCE)
     feeds = {c: feed_xml(c, [f"{c}-{i}" for i in range(5)]) for c in chans}
     yt = FakeYT()
     out = run(state, yt, feeds)
@@ -324,7 +331,7 @@ def test_enrichment_is_one_request_across_channels(state):
 def test_enrichment_batches_at_50_through_real_wrapper(state):
     chans = [f"UC{c}" * 3 for c in "bcdef"]
     for c in chans:
-        state.mark_channel_known(c, NOW)
+        state.mark_channel_known(c, KNOWN_SINCE)
     feeds = {c: feed_xml(c, [f"{c}-{i}" for i in range(14)]) for c in chans}  # 70 new ids
     ids = [f"{c}-{i}" for c in chans for i in range(14)]
     svc = FakeService(videos=[{"items": [video_item(v) for v in ids[:50]]},
@@ -337,13 +344,13 @@ def test_enrichment_batches_at_50_through_real_wrapper(state):
 
 
 def test_deleted_videos_are_dropped(state):
-    state.mark_channel_known(CH, NOW)
+    state.mark_channel_known(CH, KNOWN_SINCE)
     out = run(state, FakeYT(), {CH: feed_xml(CH, ["gone1", "ok1"])})
     assert [v.video_id for v in out.videos] == ["ok1"]
 
 
 def test_rss_failure_falls_back_to_uploads_playlist(state):
-    state.mark_channel_known(CH, NOW)
+    state.mark_channel_known(CH, KNOWN_SINCE)
     state.mark_seen("old", CH, NOW)
     yt = FakeYT(uploads={UPLOADS: ["new1", "old"]})
     out = run(state, yt, {CH: rss.RssError("down")})
@@ -353,7 +360,7 @@ def test_rss_failure_falls_back_to_uploads_playlist(state):
 
 
 def test_full_unknown_feed_triggers_fallback_capped_at_50(state):
-    state.mark_channel_known(CH, NOW)
+    state.mark_channel_known(CH, KNOWN_SINCE)
     state.mark_seen("old", CH, NOW)
     feed_ids = [f"f{i}" for i in range(15)]
     yt = FakeYT(uploads={UPLOADS: feed_ids + [f"u{i}" for i in range(60)] + ["old"]})
@@ -363,8 +370,44 @@ def test_full_unknown_feed_triggers_fallback_capped_at_50(state):
     assert len(out.videos) == 50
 
 
-def test_full_feed_with_a_known_item_does_not_fall_back(state):
+def test_fallback_on_a_known_channel_ignores_uploads_from_before_its_first_run(state):
+    # the first run read the feed, so only its 15 entries were marked seen
+    feed_ids = [f"f{i}" for i in range(15)]
+    run(state, FakeYT(), {CH: feed_xml(CH, feed_ids)}, now=NOW)
+    # later the feed fails; the uploads playlist returns 50: one new upload, the 15 seen ones and 34 older ones
+    older = [f"u{i}" for i in range(34)]
+    published = {"new1": "2026-11-02T10:00:00+00:00", **{v: "2025-07-01T00:00:00+00:00" for v in older}}
+    yt = FakeYT(uploads={UPLOADS: ["new1"] + feed_ids + older}, published=published)
+    out = run(state, yt, {CH: rss.RssError("down")}, now=datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc))
+    assert [v.video_id for v in out.videos] == ["new1"]
+    assert out.ignored_old == older
+    assert state.seen(older) == set(older)  # so they are not looked at again
+
+
+def test_an_old_upload_that_enters_the_feed_is_not_new(state):
+    # a channel deletes a recent video and an older one moves into its 15-entry feed
+    run(state, FakeYT(), {CH: feed_xml(CH, ["a", "b"])}, now=NOW)
+    feed = feed_xml(CH, ["a", "b", "ancient"], published={"ancient": "2025-07-01T00:00:00+00:00"})
+    out = run(state, FakeYT(), {CH: feed}, now=datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc))
+    assert out.videos == [] and out.ignored_old == ["ancient"]
+
+
+def test_an_upload_from_just_before_the_first_run_is_still_new(state):
+    # the feed can lag by minutes, so an upload from shortly before the first run may only show up on the second
+    run(state, FakeYT(), {CH: feed_xml(CH, ["a"])}, now=NOW)
+    feed = feed_xml(CH, ["late", "a"], published={"late": "2026-10-30T08:30:00+00:00"})  # 30 minutes before NOW
+    out = run(state, FakeYT(), {CH: feed}, now=datetime(2026, 10, 30, 15, 0, tzinfo=timezone.utc))
+    assert [v.video_id for v in out.videos] == ["late"] and out.ignored_old == []
+
+
+def test_state_channel_first_run(state):
+    assert state.channel_first_run(CH) is None
     state.mark_channel_known(CH, NOW)
+    assert state.channel_first_run(CH) == NOW
+
+
+def test_full_feed_with_a_known_item_does_not_fall_back(state):
+    state.mark_channel_known(CH, KNOWN_SINCE)
     state.mark_seen("f14", CH, NOW)
     yt = FakeYT()
     out = run(state, yt, {CH: feed_xml(CH, [f"f{i}" for i in range(15)])})
@@ -380,7 +423,7 @@ def test_full_feed_on_first_run_does_not_fall_back(state):
 
 
 def test_empty_feed_still_marks_channel_known(state):
-    run(state, FakeYT(), {CH: feed_xml(CH, [])})
+    run(state, FakeYT(), {CH: feed_xml(CH, [])}, now=KNOWN_SINCE)
     assert state.channel_known(CH)
     out = run(state, FakeYT(), {CH: feed_xml(CH, ["first-upload"])})
     assert [v.video_id for v in out.videos] == ["first-upload"]
@@ -402,7 +445,7 @@ class FailingYT(FakeYT):
 def three_known_channels(state):
     chans = ["UCaaa", "UCbbb", "UCccc"]
     for c in chans:
-        state.mark_channel_known(c, NOW)
+        state.mark_channel_known(c, KNOWN_SINCE)
     return chans
 
 
@@ -438,7 +481,7 @@ def test_rss_failure_on_first_run_is_handled(state):
 
 
 def test_dropped_videos_are_marked_seen_and_reported(state):
-    state.mark_channel_known(CH, NOW)
+    state.mark_channel_known(CH, KNOWN_SINCE)
     out = run(state, FakeYT(), {CH: feed_xml(CH, ["gone1", "ok1"])})
     assert out.dropped == ["gone1"]
     assert state.seen(["gone1", "ok1"]) == {"gone1"}
