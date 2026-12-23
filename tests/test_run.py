@@ -28,7 +28,7 @@ from app.youtube import (
     _map_error,
 )
 from tests.test_auth import FakeService, http_error
-from tests.test_detect import CH, feed_xml, video_item
+from tests.test_detect import CH, KNOWN_SINCE, feed_xml, video_item
 
 NOW = datetime(2026, 10, 30, 9, 0, tzinfo=timezone.utc)  # 02:00 Pacific, same day
 DAY = "2026-10-30"
@@ -52,6 +52,7 @@ class FakeYT:
         self.live = {}  # video id -> liveBroadcastContent; "none" when absent
         self.durations = {}  # video id -> ISO duration; PT10M when absent
         self.shorts = set()  # ids in the channel's Shorts list
+        self.published = {}  # video id -> ISO upload time; video_item's default when absent
 
     def _read(self, name):
         self.calls.append(name)
@@ -67,7 +68,11 @@ class FakeYT:
 
     def videos(self, ids):
         self._read("videos")
-        return [video_item(v, live=self.live.get(v, "none"), duration=self.durations.get(v, "PT10M")) for v in ids]
+        items = [video_item(v, live=self.live.get(v, "none"), duration=self.durations.get(v, "PT10M")) for v in ids]
+        for item in items:
+            if item["id"] in self.published:
+                item["snippet"]["publishedAt"] = self.published[item["id"]]
+        return items
 
     def shorts_ids(self, channel_id):
         self._read("shorts")
@@ -132,7 +137,7 @@ def fetcher(ids):
 @pytest.fixture
 def state():
     s = State()
-    s.mark_channel_known(CH, NOW)  # not a first run: every feed entry is new
+    s.mark_channel_known(CH, KNOWN_SINCE)  # not a first run: every feed entry is new
     yield s
     s.close()
 
@@ -205,7 +210,7 @@ def test_dry_run_with_no_state_file_creates_nothing():
 
 def test_dry_run_reports_drops_and_at_most_three_examples():
     snap = State.throwaway_copy()
-    snap.mark_channel_known(CH, NOW)
+    snap.mark_channel_known(CH, KNOWN_SINCE)
     r = go(keyword_graph("v1"), FakeYT(), snap, ["v1", "v2", "v3", "v4", "v5"], dry_run=True)
     out = runner.render(r).splitlines()
     assert "  kw: drop 4, pass 1" in out
@@ -373,7 +378,7 @@ def test_error_mapping_for_duplicates_and_full_playlists():
 
 def test_preview_node_is_read_only(state):
     snap = State.throwaway_copy()
-    snap.mark_channel_known(CH, NOW)
+    snap.mark_channel_known(CH, KNOWN_SINCE)
     passing = runner.preview_node(keyword_graph("v1"), "kw", FakeYT(), snap, NOW, fetcher(["v1", "v2"]), 0)
     snap.close()
     assert [v.video_id for v in passing] == ["v1"]
@@ -698,3 +703,93 @@ def test_no_shorts_node_files_a_short_ordinary_video_and_drops_a_real_short(stat
     fresh_meter(yt)
     go(graph(), yt, state, ["v9"])  # no Shorts filter in the graph: the list is not read
     assert yt.calls.count("shorts") == 1
+
+
+# --- old uploads and the per-run limit ---
+
+def test_uploads_from_before_the_first_run_are_counted_not_filed(state):
+    yt = FakeYT()
+    feed = feed_xml(CH, ["v1", "ancient"], published={"ancient": "2025-07-01T00:00:00+00:00"})
+    r = runner.run(graph(), yt, state, yt.meter, NOW, 8000, fetch=lambda url: feed)
+    assert yt.inserts == [(PL1, "v1")] and r.ignored_old == 1
+    assert state.seen(["ancient"]) == {"ancient"} and not state.is_filed("ancient", PL1)
+    assert "Ignored 1 upload(s) from before a channel's first run" in runner.render(r)
+
+
+def five_videos(yt):
+    """v1 is the oldest upload, v5 the newest."""
+    ids = [f"v{i}" for i in range(1, 6)]
+    yt.published = {v: f"2026-10-2{i}T00:00:00Z" for i, v in enumerate(ids, start=1)}
+    return ids
+
+
+def test_a_run_files_at_most_the_limit_and_skips_the_rest_for_good(state):
+    yt = FakeYT()
+    r = go(graph(), yt, state, five_videos(yt), max_filed=3)
+    assert sorted(v for _p, v in yt.inserts) == ["v3", "v4", "v5"]  # the newest three
+    assert r.flood_skipped == 2 and r.filed[PL1] == 3 and r.deferred == 0
+    assert state.seen(["v1", "v2"]) == {"v1", "v2"} and state.pending_rows() == []
+    assert not state.is_filed("v1", PL1)
+    assert any("more than the limit of 3" in e and "v1" in e and "v2" in e for e in r.errors)
+    assert "flood_skipped" in state.recent_runs(1)[0]["summary"] and "limit of 3" in state.recent_runs(1)[0]["summary"]["error"]
+    fresh_meter(yt)
+    again = go(graph(), yt, state, five_videos(yt), max_filed=3)
+    assert len(yt.inserts) == 3 and again.flood_skipped == 0 and again.errors == []  # the skipped stay skipped
+
+
+def test_a_run_at_the_limit_is_untouched(state):
+    yt = FakeYT()
+    r = go(graph(), yt, state, five_videos(yt), max_filed=5)
+    assert len(yt.inserts) == 5 and r.flood_skipped == 0 and r.errors == []
+    assert "error" not in state.recent_runs(1)[0]["summary"]
+
+
+def test_no_limit_by_default(state):
+    yt = FakeYT()
+    r = go(graph(), yt, state, [f"v{i}" for i in range(14)])  # under a full feed of 15
+    assert len(yt.inserts) == 14 and r.flood_skipped == 0
+
+
+def test_videos_a_filter_drops_do_not_count_toward_the_limit(state):
+    yt = FakeYT()
+    ids = five_videos(yt)
+    r = go(keyword_graph("title v5"), yt, state, ids, max_filed=1)  # only v5 matches the keyword
+    assert yt.inserts == [(PL1, "v5")] and r.flood_skipped == 0 and r.errors == []
+
+
+def test_carried_over_filings_do_not_count_toward_the_limit(state):
+    yt = FakeYT()
+    state.queue_pending("p1", PL1, CH, NOW, "deferred")
+    r = go(graph(), yt, state, five_videos(yt)[:3], max_filed=3)
+    assert len(yt.inserts) == 4 and r.flood_skipped == 0
+
+
+def test_dry_run_shows_what_the_limit_would_skip(state):
+    yt = FakeYT()
+    snap = State.throwaway_copy()
+    r = go(graph(), yt, snap, five_videos(yt), max_filed=3, dry_run=True)
+    snap.close()
+    assert r.projected[PL1] == 3 and r.flood_skipped == 2 and yt.inserts == []
+    assert state.seen(["v1"]) == set()
+    assert "more than the limit of 3" in runner.render(r)
+
+
+def test_cli_exits_6_when_the_limit_skipped_videos(monkeypatch, capsys, tmp_path, state):
+    state.close()
+    yt = FakeYT()
+    monkeypatch.setattr(cli, "_client", lambda: (yt, yt.meter))
+    monkeypatch.setattr(runner, "fetch_url", fetcher(five_videos(yt)))
+    monkeypatch.setattr(settings, "max_filed_per_run", 3)
+    gpath = tmp_path / "g.yaml"
+    gpath.write_text(json.dumps({"version": 1, "nodes": [
+        {"id": "s", "type": "source.channel", "params": {"channel_id": CH}},
+        {"id": "d", "type": "destination.playlist", "params": {"playlist_id": PL1}}],
+        "edges": [{"from": "s", "to": "d"}]}), encoding="utf-8")
+    assert cli.main(["run", "--graph", str(gpath)]) == 6
+    assert len(yt.inserts) == 3 and "more than the limit of 3" in capsys.readouterr().out
+    assert cli.main(["run", "--graph", str(gpath)]) == 0  # the next run is clean
+
+
+def test_limit_setting_defaults_to_25():
+    from app.config import Settings
+    assert Settings().max_filed_per_run == 25

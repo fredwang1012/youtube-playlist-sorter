@@ -1,7 +1,7 @@
 """Find uploads not yet processed: RSS first (free), the uploads playlist as a fallback, then enrich via videos.list."""
 import re
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from app.rss import FEED_SIZE, FeedEntry, Fetcher, RssError, fetch_feed, fetch_url
@@ -11,6 +11,9 @@ from app.youtube import ForbiddenError, NotFoundError, QuotaExceededError, RateL
 SHORT_MAX_SECONDS = 180  # a Short is at most 3 minutes long, but so are many ordinary videos
 SHORT_FALLBACK_SECONDS = 60  # when a channel's Shorts list cannot be read, only this short counts as a Short
 FALLBACK_MAX_ITEMS = 50
+# Only uploads from after a channel's first run are new. The feed can lag by minutes, so an upload from shortly
+# before the first run may show up only on the second; anything older than this before it is never filed.
+FIRST_RUN_GRACE = timedelta(days=1)
 
 _DURATION = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
 
@@ -47,6 +50,8 @@ class Detection:
     # (channel_id, what went wrong): skipped channels, and channels whose Shorts list could not be read
     errors: list[tuple[str, str]] = field(default_factory=list)
     dropped: list[str] = field(default_factory=list)  # ids missing from videos.list; already marked seen
+    # unseen ids uploaded before their channel's first run (see _channel_fresh); marked seen, never filed
+    ignored_old: list[str] = field(default_factory=list)
 
 
 def to_video(item: dict[str, Any]) -> Video:
@@ -99,13 +104,14 @@ def detect_new(
     pending: list[FeedEntry] = []
     for ch in channel_ids:
         try:
-            fresh, via_playlist = _channel_fresh(ch, yt, state, now, fetch, backfill, fallback_max_items)
+            fresh, via_playlist, old = _channel_fresh(ch, yt, state, now, fetch, backfill, fallback_max_items)
         except (NotFoundError, ForbiddenError) as err:
             # one dead or terminated channel must not stop the others; quota and rate errors still propagate
             result.errors.append((ch, type(err).__name__))
             continue
         if via_playlist:
             result.fallback_channels.append(ch)
+        result.ignored_old.extend(old)
         pending.extend(fresh)
 
     if pending:
@@ -151,14 +157,20 @@ def _mark_shorts(videos: list[Video], yt: YouTubeAPI, result: Detection) -> list
 
 def _channel_fresh(
     ch: str, yt: YouTubeAPI, state: State, now: Callable[[], datetime], fetch: Fetcher, backfill: int, fallback_max: int
-) -> tuple[list[FeedEntry], bool]:
-    """Unseen entries for one channel and whether the uploads playlist was needed."""
+) -> tuple[list[FeedEntry], bool, list[str]]:
+    """Unseen entries for one channel, whether the uploads playlist was needed, and the old ids that were ignored.
+
+    A listing can hold uploads that were never marked seen although they are old: the uploads playlist returns up
+    to 50 where the feed that marked the channel's first run held 15, and a deleted video lets an older one into
+    the feed. So on a known channel an unseen entry from before the first run is marked seen and not returned.
+    """
     via_playlist = False
     try:
         entries = fetch_feed(ch, fetch)
     except RssError:
         entries, via_playlist = _playlist_entries(yt, ch, fallback_max), True
-    first_run = not state.channel_known(ch)
+    known_since = state.channel_first_run(ch)
+    first_run = known_since is None
     # a full feed where nothing is known suggests more than FEED_SIZE uploads since the last run
     if not first_run and not via_playlist and len(entries) >= FEED_SIZE and not state.seen([e.video_id for e in entries]):
         entries, via_playlist = _playlist_entries(yt, ch, fallback_max), True
@@ -171,4 +183,9 @@ def _channel_fresh(
             state.mark_seen(e.video_id, ch, now())
         fresh = fresh[:backfill]
         state.mark_channel_known(ch, now())
-    return fresh, via_playlist
+        return fresh, via_playlist, []
+    old = [e for e in fresh if e.published < known_since - FIRST_RUN_GRACE]
+    for e in old:
+        state.mark_seen(e.video_id, ch, now())
+    ignored = {e.video_id for e in old}
+    return [e for e in fresh if e.video_id not in ignored], via_playlist, [e.video_id for e in old]

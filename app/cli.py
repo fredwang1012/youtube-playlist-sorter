@@ -86,7 +86,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(outcome.message)
         return 0
     print(runner.render(outcome.report))
-    return 1 if outcome.report.config_errors else 0
+    if outcome.report.config_errors:
+        return 1
+    return 6 if outcome.report.flood_skipped else 0  # the limit skipped videos: a failed run, so the alert goes out
 
 
 def _dry_run(graph, args: argparse.Namespace) -> int:
@@ -96,6 +98,7 @@ def _dry_run(graph, args: argparse.Namespace) -> int:
         report = runner.run(
             graph, yt, state, meter, datetime.now(timezone.utc), settings.daily_quota_budget,
             allow_any_playlist=settings.allow_any_playlist, dry_run=True, backfill=args.backfill, fetch=runner.fetch_url,
+            max_filed=settings.max_filed_per_run,
         )
     finally:
         state.close()

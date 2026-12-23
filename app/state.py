@@ -54,6 +54,11 @@ class State:
     def channel_known(self, channel_id: str) -> bool:
         return self._db.execute("SELECT 1 FROM channels WHERE channel_id = ?", (channel_id,)).fetchone() is not None
 
+    def channel_first_run(self, channel_id: str) -> datetime | None:
+        """When the channel was first read (its uploads up to then were marked seen, not filed); None if never."""
+        row = self._db.execute("SELECT first_run_at FROM channels WHERE channel_id = ?", (channel_id,)).fetchone()
+        return datetime.fromisoformat(row[0]) if row else None
+
     def mark_channel_known(self, channel_id: str, now: datetime) -> None:
         with self._db:
             self._db.execute(

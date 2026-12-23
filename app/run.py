@@ -56,6 +56,8 @@ class Report:
     already: int = 0  # filings skipped because they were already recorded or already on YouTube
     deferred: int = 0  # filings not attempted (budget, rate limit, quota); their videos stay unseen
     held: int = 0  # premieres and live streams not yet aired; they stay unseen and are checked again next run
+    ignored_old: int = 0  # unseen uploads from before their channel's first run; marked seen, never filed
+    flood_skipped: int = 0  # videos over the per-run limit; marked seen, never filed
     dropped_by_node: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     config_errors: list[str] = field(default_factory=list)
@@ -256,8 +258,11 @@ def run(
     backfill: int = 0,
     trigger: str | None = None,
     run_id: int | None = None,
+    max_filed: int = 0,
 ) -> Report:
     """Execute one run. In a dry run `state` must be a throwaway copy. Quota used is persisted even on failure.
+
+    `max_filed` limits how many newly found videos one run files (0: no limit); see _limit.
 
     `run_id` is a runs row the caller already started (jobs.run_now starts it before sign-in); without one a real
     run starts its own.
@@ -268,7 +273,7 @@ def run(
     if not dry_run and run_id is None:
         run_id = state.start_run(now)
     try:
-        _run(ctx, graph, allow_any_playlist, fetch, backfill)
+        _run(ctx, graph, allow_any_playlist, fetch, backfill, max_filed)
     except QuotaExceededError:
         report.quota_stopped = True
         report.errors.append("YouTube quota exceeded; stopped cleanly. It resets at midnight Pacific time.")
@@ -288,14 +293,48 @@ def run(
 
 
 def _summary(r: Report, trigger: str | None) -> dict:
-    return {
+    summary = {
         "trigger": trigger, "new_videos": r.new_videos, "filed": dict(r.filed), "already": r.already,
         "deferred": r.deferred, "held": r.held, "errors": [*r.config_errors, *r.errors], "gave_up": list(r.gave_up),
         "units_run": r.units_run, "units_today": r.units_today, "budget": r.budget,
     }
+    if r.ignored_old:
+        summary["ignored_old"] = r.ignored_old
+    if r.flood_skipped:
+        summary["flood_skipped"] = r.flood_skipped
+        summary["error"] = next(e for e in r.errors if e.startswith(LIMIT_PREFIX))  # the failure alert quotes this
+    return summary
 
 
-def _run(ctx: _Ctx, graph: Graph, allow_any: bool, fetch: Fetcher, backfill: int) -> None:
+LIMIT_PREFIX = "Too many new videos at once: "
+LIMIT_IDS_SHOWN = 30
+
+
+def _limit(videos: list[Video], filings: dict[str, list[str]], max_filed: int, report: Report) -> None:
+    """Keep the filings of the `max_filed` newest uploads and drop the rest (0: no limit).
+
+    A normal run finds a handful of videos. Far more at once means a bug or a long pause, and filing them all would
+    flood the playlists, so the run files the newest, skips the others for good (the caller marks a video without
+    filings seen) and reports it; the CLI then exits 6, which sends the failure alert.
+    """
+    wanted = [v for v in videos if filings.get(v.video_id)]
+    if not max_filed or len(wanted) <= max_filed:
+        return
+    newest = sorted(wanted, key=lambda v: v.published_at, reverse=True)
+    skipped = sorted(newest[max_filed:], key=lambda v: v.published_at)
+    for v in skipped:
+        del filings[v.video_id]
+    report.flood_skipped = len(skipped)
+    ids = ", ".join(v.video_id for v in skipped[:LIMIT_IDS_SHOWN])
+    more = f" and {len(skipped) - LIMIT_IDS_SHOWN} more" if len(skipped) > LIMIT_IDS_SHOWN else ""
+    report.errors.append(
+        f"{LIMIT_PREFIX}{len(wanted)} is more than the limit of {max_filed} per run (MAX_FILED_PER_RUN). "
+        f"Filed the newest {max_filed}; skipped {len(skipped)} for good: {ids}{more}. "
+        "Add those by hand if they were wanted."
+    )
+
+
+def _run(ctx: _Ctx, graph: Graph, allow_any: bool, fetch: Fetcher, backfill: int, max_filed: int = 0) -> None:
     state, report, yt, now = ctx.state, ctx.report, ctx.yt, ctx.now
     dests = _destinations(graph)
     owned = {p["id"]: p["snippet"]["title"] for p in yt.my_playlists()}
@@ -329,6 +368,7 @@ def _run(ctx: _Ctx, graph: Graph, allow_any: bool, fetch: Fetcher, backfill: int
     detection, subs = detect_recent(graph, yt, state, now, fetch, backfill)
     report.new_videos = len(detection.videos)
     report.fallback_channels = len(detection.fallback_channels)
+    report.ignored_old = len(detection.ignored_old)
     for ch, kind in detection.errors:
         report.errors.append(f"channel {ch}: {kind}")
     videos, held, expired = hold_back(detection.videos, state, now)
@@ -344,6 +384,7 @@ def _run(ctx: _Ctx, graph: Graph, allow_any: bool, fetch: Fetcher, backfill: int
     filings: dict[str, list[str]] = {}
     for vid, pid in result.filings:
         filings.setdefault(vid, []).append(pid)
+    _limit(videos, filings, max_filed, report)
 
     if report.dry_run:
         _project(report, state, ctx.day, result, by_id, filings, ctx.meter, set(dests))
@@ -424,6 +465,8 @@ def render(report: Report, graph: Graph | None = None) -> str:
         lines.append(f"  ({report.fallback_channels} channel(s) read via the uploads playlist because RSS failed)")
     if report.held:
         lines.append(f"Held until they air: {report.held} (premieres and live streams; checked again next run)")
+    if report.ignored_old:
+        lines.append(f"Ignored {report.ignored_old} upload(s) from before a channel's first run (never filed)")
     if report.dry_run and report.result:
         lines += _render_nodes(report)
         lines.append("Projected filings per playlist:")

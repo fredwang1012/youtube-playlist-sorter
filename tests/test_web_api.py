@@ -11,9 +11,9 @@ from app import auth, cli, jobs, queue, secretstore
 from app.config import settings
 from app.graph import load_graph
 from app.state import State
-from tests.test_detect import CH
+from tests.test_detect import CH, KNOWN_SINCE
 from tests.test_queue import PLA, PLB, pl_item
-from tests.test_run import DAY, NOW, PL1, OTHER
+from tests.test_run import DAY, NOW, PL1, OTHER, fetcher
 from tests.test_web_auth import API_ROUTES, LOGIN_SECRET, WRITE, call, make_env
 from tests.test_web_auth import api, env, web_settings  # noqa: F401 - fixtures
 
@@ -234,7 +234,7 @@ def test_put_graph_failed_write_keeps_old_file(api, saved_graph, monkeypatch):
 
 def test_preview_writes_nothing(api, saved_graph):
     s = db()
-    s.mark_channel_known(CH, NOW)  # not a first run, so the preview would file v1
+    s.mark_channel_known(CH, KNOWN_SINCE)  # not a first run, so the preview would file v1
     s.close()
     state_file = settings.data_dir / "state.db"
     before = hashlib.sha256(state_file.read_bytes()).hexdigest()
@@ -248,6 +248,16 @@ def test_preview_writes_nothing(api, saved_graph):
     r = api.client.post("/api/graph/preview", json={"graph": graph_doc(extra_nodes=[{"id": "x", "type": "nope"}])},
                         headers=WRITE)
     assert r.status_code == 422 and any("'x'" in e for e in r.json()["errors"])
+
+
+def test_preview_applies_the_per_run_limit(api, saved_graph, monkeypatch):
+    s = db()
+    s.mark_channel_known(CH, KNOWN_SINCE)
+    s.close()
+    monkeypatch.setattr(settings, "max_filed_per_run", 1)
+    monkeypatch.setattr(api.deps, "fetch", fetcher(["v1", "v2"]))
+    report = api.client.post("/api/graph/preview", json={"graph": graph_doc()}, headers=WRITE).json()["report"]
+    assert f"Title {PL1}: 1" in report and "more than the limit of 1" in report
 
 
 def test_preview_reserved_node_is_422(api):

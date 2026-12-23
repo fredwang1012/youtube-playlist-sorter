@@ -115,7 +115,7 @@ def run_now(
                     report = runner.run(
                         graph, yt, state, meter, now, cfg.daily_quota_budget,
                         allow_any_playlist=cfg.allow_any_playlist, fetch=runner.fetch_url, backfill=backfill,
-                        trigger=trigger, run_id=run_id,
+                        trigger=trigger, run_id=run_id, max_filed=cfg.max_filed_per_run,
                     )
                 except Exception as err:
                     kind, outcome = _failure(err)
