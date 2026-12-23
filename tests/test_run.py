@@ -157,7 +157,7 @@ def test_files_new_videos_and_records_state(state):
     assert yt.inserts == [(PL1, "v1"), (PL1, "v2")]
     assert r.new_videos == 2 and r.filed[PL1] == 2
     assert state.is_filed("v1", PL1) and state.seen(["v1", "v2"]) == {"v1", "v2"}
-    assert state.quota_used(DAY) == yt.meter.total == 2 + 2 * INSERT_COST  # playlists + videos + inserts
+    assert state.quota_used(DAY) == yt.meter.total == 3 + 2 * INSERT_COST  # playlists + videos + snapshot + inserts
     out = runner.render(r)
     assert "Title PLaaaaaaaaaa1: 2" in out and f"{yt.meter.total} used today / budget 8000" in out
 
@@ -225,7 +225,7 @@ def test_dry_run_reports_drops_and_at_most_three_examples():
 
 def test_budget_stop_and_carry_over(state):
     yt = FakeYT()
-    r = go(graph(), yt, state, ["v1", "v2", "v3"], budget=2 + 2 * INSERT_COST)  # 2 reads + two inserts
+    r = go(graph(), yt, state, ["v1", "v2", "v3"], budget=3 + 2 * INSERT_COST)  # 3 reads + two inserts
     assert yt.inserts == [(PL1, "v1"), (PL1, "v2")] and r.deferred == 1
     assert state.pending_rows() == [("v3", PL1, CH, 0)]  # carried over in the pending queue
     assert "Deferred to the next run: 1" in runner.render(r)
@@ -237,7 +237,7 @@ def test_budget_stop_and_carry_over(state):
 
 def test_deferred_video_gone_from_feed_is_still_filed(state):
     yt = FakeYT()
-    go(graph(), yt, state, ["v1", "v2", "v3"], budget=2 + 2 * INSERT_COST)
+    go(graph(), yt, state, ["v1", "v2", "v3"], budget=3 + 2 * INSERT_COST)
     fresh_meter(yt)
     r = go(graph(), yt, state, ["v9"])  # v3 has dropped out of the feed
     assert (PL1, "v3") in yt.inserts and r.filed[PL1] == 2 and r.deferred == 0
@@ -506,7 +506,7 @@ def test_units_are_saved_as_they_are_spent(state, monkeypatch):
     monkeypatch.setattr(state, "complete_filing", die)
     with pytest.raises(Crash):
         go(graph(), yt, state, ["v1", "v2"])
-    assert state.quota_used(DAY) == yt.meter.total == 2 + INSERT_COST
+    assert state.quota_used(DAY) == yt.meter.total == 3 + INSERT_COST  # playlists, videos, snapshot, one insert
 
 
 def test_dry_run_leaves_real_state_file_byte_identical(state):

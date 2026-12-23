@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS pending (
     UNIQUE (video_id, playlist_id));
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, finished_at TEXT, summary TEXT);
+CREATE TABLE IF NOT EXISTS snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, playlist_id TEXT NOT NULL, taken_at TEXT NOT NULL, reason TEXT NOT NULL,
+    count INTEGER NOT NULL, items TEXT NOT NULL);
 """
 
 
@@ -133,6 +136,44 @@ class State:
             {"id": r[0], "started_at": r[1], "finished_at": r[2], "summary": json.loads(r[3]) if r[3] else None}
             for r in rows
         ]
+
+    # snapshots: a playlist's items as JSON, written by app.snapshots
+
+    def add_snapshot(self, playlist_id: str, now: datetime, reason: str, count: int, items: str) -> int:
+        with self._db:
+            cur = self._db.execute(
+                "INSERT INTO snapshots (playlist_id, taken_at, reason, count, items) VALUES (?, ?, ?, ?, ?)",
+                (playlist_id, now.isoformat(), reason, count, items),
+            )
+        return cur.lastrowid
+
+    def latest_snapshot_items(self, playlist_id: str) -> str | None:
+        row = self._db.execute(
+            "SELECT items FROM snapshots WHERE playlist_id = ? ORDER BY id DESC LIMIT 1", (playlist_id,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def snapshot(self, snapshot_id: int) -> dict | None:
+        row = self._db.execute(
+            "SELECT id, playlist_id, taken_at, reason, count, items FROM snapshots WHERE id = ?", (snapshot_id,)
+        ).fetchone()
+        return dict(zip(("id", "playlist_id", "taken_at", "reason", "count", "items"), row)) if row else None
+
+    def snapshots(self, limit: int = 50) -> list[dict]:
+        """Newest first, without the item lists."""
+        rows = self._db.execute(
+            "SELECT id, playlist_id, taken_at, reason, count FROM snapshots ORDER BY taken_at DESC, id DESC LIMIT ?",
+            (limit,),
+        )
+        return [dict(zip(("id", "playlist_id", "taken_at", "reason", "count"), r)) for r in rows]
+
+    def prune_snapshots(self, playlist_id: str, keep: int) -> None:
+        with self._db:
+            self._db.execute(
+                "DELETE FROM snapshots WHERE playlist_id = ? AND id NOT IN "
+                "(SELECT id FROM snapshots WHERE playlist_id = ? ORDER BY id DESC LIMIT ?)",
+                (playlist_id, playlist_id, keep),
+            )
 
     def kv_get(self, key: str) -> tuple[str, datetime] | None:
         row = self._db.execute("SELECT value, at FROM kv WHERE key = ?", (key,)).fetchone()

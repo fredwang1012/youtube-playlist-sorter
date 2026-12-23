@@ -1,7 +1,8 @@
 """YouTube Data API wrapper. Every call records its quota cost.
 
-The writes are playlistItems.insert and playlistItems.delete; delete is called only from app.queue.tick, which
-checks the item belongs to the saved queue playlist first.
+The writes are playlistItems.insert and playlistItems.delete. delete is called from app.queue.tick, which checks the
+item belongs to the saved queue playlist first, and from app.snapshots.restore (CLI only), which removes items added
+to one of the owner's playlists since a snapshot.
 """
 import json
 from typing import Any, Callable, Protocol
@@ -239,5 +240,5 @@ class RealYouTube:
         )
 
     def remove_playlist_item(self, item_id: str) -> None:
-        """Delete one playlist item (50 units). Only app.queue.tick may call this."""
+        """Delete one playlist item (50 units). Only app.queue.tick and app.snapshots.restore may call this."""
         self._run(self._svc.playlistItems().delete(id=item_id), "playlistItems.delete", DELETE_COST)

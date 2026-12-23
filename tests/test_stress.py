@@ -108,6 +108,11 @@ class World:
         self.meter.record("playlists.list", 1)
         return [{"id": PL, "snippet": {"title": "queue"}}]
 
+    def queue_items(self, playlist_id: str) -> list[dict]:
+        self.meter.record("playlistItems.list", 1)
+        return [{"id": f"item-{v}", "snippet": {"title": f"t {v}", "publishedAt": START.isoformat()},
+                 "contentDetails": {"videoId": v}} for v in self.inserts]
+
     def insert_into_playlist(self, playlist_id: str, video_id: str) -> None:
         self.meter.record("playlistItems.insert", INSERT_COST)
         self.inserts.append(video_id)

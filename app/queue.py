@@ -1,13 +1,14 @@
 """The watch queue: one owned playlist, listed from YouTube with a short cache, where a tick removes the item.
 
-tick is the only caller of playlistItems.delete. It deletes an item only when that item id is in a listing of the saved
-queue playlist (fetched from YouTube, never taken from the caller) with the expected video id. Every other playlist
-stays insert-only.
+tick deletes an item only when that item id is in a listing of the saved queue playlist (fetched from YouTube, never
+taken from the caller) with the expected video id, and saves that listing as a snapshot first. The only other caller
+of playlistItems.delete is app.snapshots.restore, which runs from the CLI alone.
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal, Protocol
 
+from app import snapshots
 from app.detect import parse_duration
 from app.run import quota_day
 from app.state import State
@@ -147,9 +148,11 @@ def tick(yt: YouTubeAPI, state: State, now: datetime, item: ItemRef, budget_ceil
             raise QueueError("queue changed, refresh")
         _ceiling_check(state, day, budget_ceiling)
         before = yt.meter.total
-        found = _find(list_queue(yt, state, now), item.item_id, saved)
+        listing = list_queue(yt, state, now)
+        found = _find(listing, item.item_id, saved)
         if found is None and yt.meter.total == before:  # cache hit without the item: fetch once more
-            found = _find(list_queue(yt, state, now, max_age=timedelta(0)), item.item_id, saved)
+            listing = list_queue(yt, state, now, max_age=timedelta(0))
+            found = _find(listing, item.item_id, saved)
         if found is None:
             return "already_gone"
         if found.video_id != item.video_id:
@@ -157,6 +160,11 @@ def tick(yt: YouTubeAPI, state: State, now: datetime, item: ItemRef, budget_ceil
         _ceiling_check(state, day, budget_ceiling)  # the listing may have spent units
         if get_queue_playlist(state) != saved:
             raise QueueError("queue changed, refresh")
+        # the queue as it was before this removal; the listing was needed anyway, so this costs no quota
+        snapshots.take(
+            state, saved, [snapshots.Item(i.item_id, i.video_id, i.title, i.channel, i.added_at) for i in listing],
+            now, "tick",
+        )
         before = yt.meter.total
         try:
             yt.remove_playlist_item(found.item_id)
