@@ -52,9 +52,10 @@ interface Tested {
   key: string; // rulesKey of the graph it was run on
 }
 
-function tally({ passed, dropped }: NodeResult, type: string): string {
-  if (specFor(type)?.group === "destination") return `${passed.length} match`;
-  return dropped.length ? `${passed.length} pass · ${dropped.length} drop` : `${passed.length} pass`;
+function tally({ passed, dropped, waiting }: NodeResult, type: string): string {
+  const wait = waiting.length ? ` · ${waiting.length} no answer` : "";
+  if (specFor(type)?.group === "destination") return `${passed.length} match${wait}`;
+  return (dropped.length ? `${passed.length} pass · ${dropped.length} drop` : `${passed.length} pass`) + wait;
 }
 
 const NAMED_NODE = /node '([^']+)'|(?:source|destination) '([^']+)'/g;
@@ -78,6 +79,7 @@ function summary(type: string, p: Params): string {
     }
     case "filter.shorts": return p.mode === "only" ? "Shorts only" : "No Shorts";
     case "filter.age": return p.max_days !== undefined ? `≤ ${p.max_days} days old` : "";
+    case "filter.llm": return String(p.prompt ?? "");
     case "destination.playlist": return String(p.title ?? p.playlist_id ?? "");
     default: return "";
   }
@@ -509,6 +511,7 @@ function PreviewSummary({ data, nodes, fresh, onNode }: {
         Tried on {plural(data.videos.length, "recent video")}, up to {data.per_channel} from{" "}
         {data.channels === 1 ? "1 channel" : `each of ${data.channels} channels`}. Nothing was filed or saved.
         This used {plural(data.units, "quota unit")}.
+        {data.model_calls ? ` It asked the model about ${plural(data.model_calls, "video")}; the answers it got are saved, so a run won't ask again.` : ""}
       </p>
       <p className="small">
         {unhandled ? `${unhandled} of them ${unhandled === 1 ? "is" : "are"} new, for the next run to sort.` : "None of them is new."}
@@ -546,7 +549,7 @@ function NodePreview({ ref, result, type, fresh, onAll }: {
   onAll: () => void;
 }) {
   const group = specFor(type)?.group ?? "filter";
-  const { passed, dropped } = result;
+  const { passed, dropped, waiting } = result;
   return (
     <section className="preview" aria-label="Preview at this node" ref={ref}>
       <div className="preview-head">
@@ -554,9 +557,13 @@ function NodePreview({ ref, result, type, fresh, onAll }: {
         <button type="button" className="link small" onClick={onAll}>All nodes</button>
       </div>
       {!fresh && <p className="notice info" role="status">{STALE}</p>}
-      {passed.length + dropped.length === 0 && <p className="muted small">No recent video reached this node.</p>}
+      {passed.length + dropped.length + waiting.length === 0 && <p className="muted small">No recent video reached this node.</p>}
       <VideoList title={group === "destination" ? "Match" : "Pass"} rows={passed} reasons={group === "filter"} />
       <VideoList title="Drop" rows={dropped} reasons />
+      {waiting.length > 0 && (
+        <p className="muted small">The topic filter has no answer for these yet. A run leaves them alone and asks again next time.</p>
+      )}
+      <VideoList title="No answer yet" rows={waiting} reasons />
     </section>
   );
 }
@@ -676,11 +683,19 @@ function Field({ spec, params, playlists, set, onParams }: {
           <span>{spec.label}</span>
           <input
             value={typeof value === "string" ? value : ""}
-            onChange={(e) => set(spec.key, e.target.value)}
+            onChange={(e) => set(spec.key, spec.optional && !e.target.value.trim() ? undefined : e.target.value)}
             autoCapitalize="off"
             autoCorrect="off"
             spellCheck={false}
           />
+          {help}
+        </label>
+      );
+    case "longtext":
+      return (
+        <label className="field">
+          <span>{spec.label}</span>
+          <textarea rows={4} value={typeof value === "string" ? value : ""} onChange={(e) => set(spec.key, e.target.value)} />
           {help}
         </label>
       );
@@ -809,7 +824,7 @@ function NumberField({ spec, value, set }: { spec: FieldSpec; value: unknown; se
           if (Number.isFinite(n) && (spec.kind !== "int" || /^\d+$/.test(t))) set(spec.key, n);
         }}
       />
-      {spec.optional && <small className="muted">Leave empty for no limit.</small>}
+      {spec.help ? <small className="muted">{spec.help}</small> : spec.optional && <small className="muted">Leave empty for no limit.</small>}
     </label>
   );
 }

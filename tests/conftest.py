@@ -54,6 +54,17 @@ def client_secret(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_model(monkeypatch):
+    """No test may reach the Anthropic API: every model call costs money. Tests pass a stand-in client instead."""
+    import anthropic
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a test tried to build a real Anthropic client")
+
+    monkeypatch.setattr(anthropic, "Anthropic", refuse)
+
+
+@pytest.fixture(autouse=True)
 def _no_rss_retry_delay(monkeypatch):
     from app import rss
     monkeypatch.setattr(rss, "RETRY_DELAY_SECONDS", 0.0)

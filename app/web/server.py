@@ -20,7 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import auth as youtube_auth
-from app import jobs
+from app import jobs, llm
 from app import run as runner
 from app.config import Settings
 from app.rss import Fetcher
@@ -47,6 +47,8 @@ class Deps:
     verify_id_token: Callable[[str, str], dict[str, Any]] = google_verify
     fetch: Fetcher = runner.fetch_url
     static_dir: Path = STATIC_DIR
+    make_classifier: Callable[[], llm.Classifier | None] = llm.real_classifier  # the topic filter's model
+    llm_key_saved: Callable[[], bool] = llm.key_saved
 
 
 def _is_api(request: Request) -> bool:

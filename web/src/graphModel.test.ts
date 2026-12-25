@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fromFlow, toFlow, type GraphDoc } from "./graphModel";
+import { fromFlow, specFor, toFlow, type GraphDoc } from "./graphModel";
 
 // graphs/example.yaml, with editor positions added to every node
 const example: GraphDoc = {
@@ -44,6 +44,16 @@ describe("graphModel", () => {
     expect(edges).toHaveLength(5);
     expect(nodes.find((n) => n.id === "recent")?.position).toEqual({ x: 660, y: -30 });
     expect(fromFlow(nodes, edges, example.settings)).toEqual(example);
+  });
+
+  it("offers the topic filter with a prompt, and keeps the router for later", () => {
+    const topic = specFor("filter.llm")!;
+    expect(topic.reserved).toBeUndefined();
+    expect(topic.defaults).toEqual({ prompt: "" });
+    expect(topic.fields.map((f) => [f.key, f.kind, f.optional ?? false])).toEqual([
+      ["prompt", "longtext", false], ["min_confidence", "number", true], ["model", "text", true],
+    ]);
+    expect(specFor("router.llm")?.reserved).toBe(true);
   });
 
   it("fromFlow drops edges to deleted nodes", () => {

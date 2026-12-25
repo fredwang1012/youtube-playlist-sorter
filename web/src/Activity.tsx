@@ -65,6 +65,8 @@ function Run({ run, titles }: { run: RunRow; titles: Record<string, string> }) {
             {s.already ? ` · ${s.already} already filed` : ""}
             {s.deferred ? ` · ${s.deferred} deferred` : ""}
             {s.held ? ` · ${s.held} waiting to air` : ""}
+            {s.waiting ? ` · ${s.waiting} waiting for the topic filter` : ""}
+            {s.llm_calls ? ` · ${s.llm_calls} model call${s.llm_calls === 1 ? "" : "s"}` : ""}
             {units !== undefined ? ` · ${units} units` : ""}
             {duration ? ` · took ${duration}` : ""}
           </p>
@@ -160,6 +162,12 @@ export default function Activity({ active }: { active: boolean }) {
             </div>
           )}
           <QuotaBar used={data.quota.used_today} budget={data.quota.budget} ceiling={data.quota.tick_ceiling} />
+          {data.llm && data.llm.calls_today > 0 && (
+            <p className="muted small pad">
+              Topic filter: {data.llm.calls_today.toLocaleString()} of {data.llm.cap.toLocaleString()} model calls today
+              {" "}({(data.llm.input_tokens + data.llm.output_tokens).toLocaleString()} tokens).
+            </p>
+          )}
           <h2 className="section">Recent runs</h2>
           {data.runs.length === 0 ? (
             <p className="empty">No runs yet.</p>

@@ -91,6 +91,8 @@ export interface RunSummary {
   units_today?: number;
   units?: number; // older rows: units this run
   budget?: number;
+  waiting?: number; // videos the topic filter has no answer for yet; asked again next run
+  llm_calls?: number; // model calls this run
 }
 
 export interface RunRow {
@@ -104,6 +106,7 @@ export interface Activity {
   running: boolean;
   runs: RunRow[];
   quota: { used_today: number; budget: number; tick_ceiling: number };
+  llm?: { calls_today: number; cap: number; input_tokens: number; output_tokens: number }; // the topic filter's model
   last_manual: { status: "done" | "already_running" | "error"; message: string; finished_at: string | null } | null;
 }
 

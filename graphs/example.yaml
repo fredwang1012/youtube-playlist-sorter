@@ -4,8 +4,9 @@ settings:
   # "all": file into every matching destination.
   # "first": stop at the first destination reached; edge targets are visited in lexicographic node-id order.
   multi_match: all
-  # Reserved node types (filter.llm, router.llm) validate, but a graph containing one fails at run time
-  # with "not implemented in this version", even if the node is unreachable. Do not add them yet.
+  # filter.llm (the topic filter) calls a paid model and needs an API key: see the README before adding one.
+  # The reserved node type router.llm validates, but a graph containing it fails at run time with
+  # "not implemented in this version", even if the node is unreachable. Do not add it yet.
 nodes:
   - id: cooking_channels
     type: source.channel_group

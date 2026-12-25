@@ -16,11 +16,11 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
-from app import jobs, queue
+from app import jobs, llm, queue
 from app import preview as previewer
 from app import run as runner
 from app.config import Settings
-from app.graph import Graph, GraphError, NotImplementedInThisVersion, parse_graph
+from app.graph import Graph, GraphError, NotImplementedInThisVersion, has_llm_filter, parse_graph
 from app.state import State
 
 if TYPE_CHECKING:
@@ -193,7 +193,9 @@ def build_router(cfg: Settings, deps: "Deps") -> APIRouter:
 
     @router.post("/run", status_code=202)
     def start_run() -> dict:
-        status = jobs.start_background("manual", make_client=deps.make_client, settings=cfg)
+        status = jobs.start_background(
+            "manual", make_client=deps.make_client, settings=cfg, make_classifier=deps.make_classifier
+        )
         return {"status": status}
 
     @router.get("/activity")
@@ -203,11 +205,17 @@ def build_router(cfg: Settings, deps: "Deps") -> APIRouter:
             running = jobs.is_running(state, now)
             runs = state.recent_runs()
             used = state.quota_used(runner.quota_day(now))
+            llm_calls, llm_in, llm_out = state.llm_usage(runner.quota_day(now))
         last = jobs.last_outcome()
         return {
             "running": running,
             "runs": runs,
             "quota": {"used_today": used, "budget": cfg.daily_quota_budget, "tick_ceiling": cfg.tick_quota_ceiling},
+            # the topic filter's model calls today (Pacific day, like the quota) and the tokens they used
+            "llm": {
+                "calls_today": llm_calls, "cap": cfg.llm_daily_call_cap,
+                "input_tokens": llm_in, "output_tokens": llm_out,
+            },
             "last_manual": last and {
                 "status": last.status, "message": last.message,
                 "finished_at": last.finished_at.isoformat() if last.finished_at else None,
@@ -234,7 +242,13 @@ def build_router(cfg: Settings, deps: "Deps") -> APIRouter:
             _write_atomic(cfg.graph_path, yaml.safe_dump(body.graph, sort_keys=False, allow_unicode=True))
         except OSError:
             return JSONResponse({"error": "Could not save the graph file."}, 500)
-        return {"ok": True, "warnings": graph.warnings}
+        warnings = list(graph.warnings)
+        if has_llm_filter(graph) and not deps.llm_key_saved():
+            warnings.append(
+                f"These rules have a topic filter, but {llm.NO_KEY}. Until one is, videos that reach it wait: "
+                "they are not filed and not dropped."
+            )
+        return {"ok": True, "warnings": warnings}
 
     @router.post("/graph/preview")
     def preview(body: GraphBody = Depends(json_body(GraphBody))) -> Any:
@@ -250,8 +264,12 @@ def build_router(cfg: Settings, deps: "Deps") -> APIRouter:
                 errors = foreign_playlists(graph, yt, now)
                 if errors:
                     return JSONResponse({"errors": errors}, 422)
+                # answers are saved in the real state, so the next run does not pay for them again
+                judge = llm.make_judge(
+                    cfg, state, runner.quota_day(now), now, deps.make_classifier, cfg.llm_preview_call_cap
+                )
                 result = previewer.preview(
-                    graph, yt, scratch, now, deps.fetch, max_filed=cfg.max_filed_per_run
+                    graph, yt, scratch, now, deps.fetch, max_filed=cfg.max_filed_per_run, judge=judge
                 )
                 units = yt.meter.total - before
         except NotImplementedInThisVersion as err:
@@ -262,6 +280,7 @@ def build_router(cfg: Settings, deps: "Deps") -> APIRouter:
             "per_channel": result.per_channel,
             "channels": result.channels,
             "units": units,
+            "model_calls": judge.calls,
             "videos": [{
                 "id": t.video.video_id,
                 "title": t.video.title,

@@ -21,6 +21,13 @@ class Settings(BaseSettings):
     max_filed_per_run: int = 25
     allow_any_playlist: bool = False
 
+    # topic filter (filter.llm); its API key is the secret "anthropic-api-key", never a setting
+    llm_model: str = "claude-haiku-5-5"  # used by nodes that name no model
+    # Model calls allowed per Pacific day, failed ones included. Past it, videos wait for the next day.
+    llm_daily_call_cap: int = 200
+    # A Preview asks the model about at most this many videos it has no saved answer for (the newest).
+    llm_preview_call_cap: int = 25
+
     # server
     secrets_backend: Literal["keyring", "systemd"] = "keyring"
     credentials_dir: Path | None = None
