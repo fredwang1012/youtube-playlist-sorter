@@ -3,7 +3,7 @@
 Only playlistItems.insert writes to YouTube, and a playlist's items are saved as a snapshot (app.snapshots) before
 the run's first insert into it. A video is marked seen once all its filings were attempted; videos cut
 short by the budget, a rate limit or a quota error stay unseen and are picked up by the next run. A dry run reads
-from a throwaway copy of the state and never inserts.
+from a throwaway copy of the state and never inserts; its caller adds the units it spent to the real quota log.
 """
 import json
 import time

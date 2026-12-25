@@ -1,5 +1,4 @@
 """The JSON API behind the web UI: queue and ticks, runs and activity, settings, and the rule graph editor."""
-import hashlib
 import logging
 import os
 import threading
@@ -20,6 +19,15 @@ from tests.test_web_auth import api, env, web_settings  # noqa: F401 - fixtures
 
 def db():
     return State(settings.data_dir / "state.db")
+
+
+def state_dump():
+    """Every table of the real state database, row by row."""
+    s = db()
+    tables = [r[0] for r in s._db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
+    dump = {t: s._db.execute(f"SELECT * FROM {t}").fetchall() for t in tables}
+    s.close()
+    return dump
 
 
 def with_queue(e, playlist_id=PLB, n=2):
@@ -236,13 +244,14 @@ def test_preview_writes_nothing(api, saved_graph):
     s = db()
     s.mark_channel_known(CH, KNOWN_SINCE)  # not a first run, so the preview would file v1
     s.close()
-    state_file = settings.data_dir / "state.db"
-    before = hashlib.sha256(state_file.read_bytes()).hexdigest()
+    spent, before = api.yt.meter.total, state_dump()
     r = api.client.post("/api/graph/preview", json={"graph": graph_doc()}, headers=WRITE)
     assert r.status_code == 200
     report = r.json()["report"]
     assert "DRY RUN - nothing written. New videos: 1" in report and f"Title {PL1}: 1" in report
-    assert hashlib.sha256(state_file.read_bytes()).hexdigest() == before
+    units = api.yt.meter.total - spent
+    assert units > 0 and state_dump() == {**before, "quota_log": [(DAY, units)]}  # the units, and nothing else
+    assert api.client.get("/api/activity").json()["quota"]["used_today"] == units
     assert settings.graph_path.read_bytes() == saved_graph
     assert api.yt.inserts == []
     r = api.client.post("/api/graph/preview", json={"graph": graph_doc(extra_nodes=[{"id": "x", "type": "nope"}])},

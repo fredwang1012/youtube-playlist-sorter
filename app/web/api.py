@@ -236,18 +236,19 @@ def build_router(cfg: Settings, deps: "Deps") -> APIRouter:
             graph = parse_graph(body.graph)
         except GraphError as err:
             return JSONResponse({"errors": err.errors}, 422)
-        yt, meter = deps.make_client()
-        state = State.throwaway_copy(cfg.data_dir / "state.db")  # writes stay in memory
+        now = deps.now()
+        scratch = State.throwaway_copy(cfg.data_dir / "state.db")  # writes stay in memory
         try:
-            report = runner.run(
-                graph, yt, state, meter, deps.now(), cfg.daily_quota_budget,
-                allow_any_playlist=cfg.allow_any_playlist, dry_run=True, fetch=deps.fetch,
-                max_filed=cfg.max_filed_per_run,
-            )
+            with open_state() as state, youtube(state, now) as yt:  # the real state only gets the units spent
+                report = runner.run(
+                    graph, yt, scratch, yt.meter, now, cfg.daily_quota_budget,
+                    allow_any_playlist=cfg.allow_any_playlist, dry_run=True, fetch=deps.fetch,
+                    max_filed=cfg.max_filed_per_run,
+                )
         except NotImplementedInThisVersion as err:
             return JSONResponse({"errors": [str(err)]}, 422)
         finally:
-            state.close()
+            scratch.close()
         return {"report": runner.render(report, graph)}
 
     return router

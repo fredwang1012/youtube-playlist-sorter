@@ -4,9 +4,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app import cli, run as runner
-from app.config import ROOT, settings
+from app.config import ROOT
 from tests.test_detect import feed_xml, video_item
-from tests.test_run import Crash, FakeYT
+from tests.test_run import Crash, FakeYT, only_quota_was_written
 
 CH1, CH2 = "UCexample000000000000001", "UCexample000000000000002"
 PL = "PLexampleExamplePlaylist01"
@@ -43,12 +43,10 @@ def run_cli(*extra):
 
 def test_example_graph_end_to_end(setup, capsys):
     yt = setup
-    state_db = settings.data_dir / "state.db"
-
     assert run_cli("--dry-run") == 0
     out = capsys.readouterr().out
     assert "DRY RUN" in out and f"Title {PL}: 2" in out
-    assert yt.inserts == [] and not state_db.exists()
+    assert yt.inserts == [] and only_quota_was_written(yt.meter.total)
 
     assert run_cli() == 0
     out = capsys.readouterr().out

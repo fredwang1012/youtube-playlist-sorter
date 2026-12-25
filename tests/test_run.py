@@ -397,6 +397,60 @@ def test_cli_auth_expired_exit_2(monkeypatch, capsys):
     assert err.count("\n") == 1 and "expired or was revoked" in err and "7 days" in err
 
 
+def table_counts(s):
+    tables = [r[0] for r in s._db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
+    return {t: s._db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
+
+
+def only_quota_was_written(units):
+    """The real state holds `units` in the quota log and nothing else."""
+    s = State()
+    try:
+        rows = s._db.execute("SELECT units FROM quota_log").fetchall()
+        return rows == [(units,)] and {t for t, n in table_counts(s).items() if n} == {"quota_log"}
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("command", [["run", "--dry-run"], ["preview", "--node", "s"]])
+def test_cli_dry_run_and_preview_count_their_quota(monkeypatch, capsys, tmp_path, state, command):
+    gpath = tmp_path / "g.json"
+    gpath.write_text(json.dumps({"version": 1, "nodes": [
+        {"id": "s", "type": "source.subscriptions"},
+        {"id": "d", "type": "destination.playlist", "params": {"playlist_id": PL1}}],
+        "edges": [{"from": "s", "to": "d"}]}))
+    today = runner.quota_day(datetime.now(timezone.utc))
+    state.add_quota(today, 100)
+    before = table_counts(state)
+    yt = FakeYT(subs=[CH])
+    monkeypatch.setattr(cli, "_client", lambda: (yt, yt.meter))
+    monkeypatch.setattr(runner, "fetch_url", fetcher(["v1", "v2"]))
+    assert cli.main([command[0], "--graph", str(gpath), *command[1:]]) == 0
+    assert yt.meter.total > 0 and state.quota_used(today) == 100 + yt.meter.total
+    assert table_counts(state) == before and state.seen(["v1", "v2"]) == set()  # nothing but the units
+    capsys.readouterr()
+
+
+def test_cli_dry_run_that_fails_still_counts_its_quota(monkeypatch, capsys, tmp_path):
+    gpath = tmp_path / "g.json"
+    gpath.write_text(json.dumps({"version": 1, "nodes": [
+        {"id": "s", "type": "source.channel", "params": {"channel_id": CH}},
+        {"id": "d", "type": "destination.playlist", "params": {"playlist_id": PL1}}],
+        "edges": [{"from": "s", "to": "d"}]}))
+    yt = FakeYT()
+
+    def broken(ids):
+        yt._read("videos")
+        raise YouTubeError("YouTube API error 400 during videos.list.")
+
+    yt.videos = broken
+    monkeypatch.setattr(cli, "_client", lambda: (yt, yt.meter))
+    monkeypatch.setattr(runner, "fetch_url", fetcher(["v1"]))
+    assert cli.main(["run", "--graph", str(gpath), "--dry-run", "--backfill", "5"]) == 1
+    assert only_quota_was_written(2)
+    capsys.readouterr()
+
+
 def test_cli_dry_run_and_preview_end_to_end(monkeypatch, capsys, tmp_path):
     gpath = tmp_path / "g.json"
     gpath.write_text(json.dumps({"version": 1, "nodes": [
@@ -408,7 +462,7 @@ def test_cli_dry_run_and_preview_end_to_end(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(runner, "fetch_url", fetcher(["v1"]))
     assert cli.main(["run", "--graph", str(gpath), "--dry-run", "--backfill", "5"]) == 0
     assert "DRY RUN" in capsys.readouterr().out
-    assert yt.inserts == [] and not (settings.data_dir / "state.db").exists()
+    assert yt.inserts == [] and only_quota_was_written(yt.meter.total)
     assert cli.main(["preview", "--graph", str(gpath), "--node", "s"]) == 0
     assert "v1" in capsys.readouterr().out
     assert cli.main(["preview", "--graph", str(gpath), "--node", "nope"]) == 1
