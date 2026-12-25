@@ -103,9 +103,10 @@ def run_now(
             return RunOutcome("error", None, "Graph is invalid: " + "; ".join(err.errors), err)
         except OSError as err:
             return RunOutcome("error", None, f"Cannot read graph file {cfg.graph_path}: {err.strerror or type(err).__name__}", err)
-    now = now or datetime.now(timezone.utc)
     try:
         with _locked(cfg.data_dir / "run.lock", wait):
+            now = now or datetime.now(timezone.utc)  # after the wait: waiting for the lock is not part of the run
+            clock = runner.clock_from(now)
             state = State(cfg.data_dir / "state.db")
             try:
                 # the runs row comes first, so a run that fails (even at sign-in) still shows in Activity
@@ -115,12 +116,13 @@ def run_now(
                     report = runner.run(
                         graph, yt, state, meter, now, cfg.daily_quota_budget,
                         allow_any_playlist=cfg.allow_any_playlist, fetch=runner.fetch_url, backfill=backfill,
-                        trigger=trigger, run_id=run_id, max_filed=cfg.max_filed_per_run,
+                        trigger=trigger, run_id=run_id, max_filed=cfg.max_filed_per_run, clock=clock,
                     )
                 except Exception as err:
                     kind, outcome = _failure(err)
                     counted = state.run_summary(run_id) or {"trigger": trigger}  # what runner.run saved, if anything
-                    state.finish_run(run_id, now, {**counted, "trigger": trigger, "error": outcome.message, "kind": kind})
+                    summary = {**counted, "trigger": trigger, "error": outcome.message, "kind": kind}
+                    state.finish_run(run_id, clock(), summary)
                     return outcome
             finally:
                 state.close()

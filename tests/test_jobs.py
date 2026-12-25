@@ -1,7 +1,8 @@
 """Shared run entry point: the timer (CLI) and "Check now" both go through jobs.run_now under the run lock."""
 import json
 import threading
-from datetime import timedelta
+import time
+from datetime import datetime, timedelta
 
 import httplib2
 import pytest
@@ -72,6 +73,43 @@ def test_run_now_records_trigger(gpath, yt):
     assert summary["trigger"] == "manual"
     assert summary["filed"] == {PL1: 1} and summary["errors"] == []
     assert summary["units_run"] == out.report.units_run and summary["units_today"] == out.report.units_today
+
+
+def took(row):
+    return (datetime.fromisoformat(row["finished_at"]) - datetime.fromisoformat(row["started_at"])).total_seconds()
+
+
+def slow_client(yt, error=None):
+    def make():
+        time.sleep(0.05)
+        if error:
+            raise error
+        return yt, yt.meter
+    return make
+
+
+def test_a_run_records_when_it_began_and_when_it_ended(gpath, yt):
+    jobs.run_now("timer", make_client=slow_client(yt), now=NOW)
+    [row] = runs()
+    assert row["started_at"] == NOW.isoformat()
+    assert 0.05 <= took(row) < 30  # sign-in counts: the row is started before it
+
+
+def test_a_failed_run_records_when_it_ended_too(gpath, yt):
+    jobs.run_now("timer", make_client=slow_client(yt, RuntimeError("bug")), now=NOW)
+    [row] = runs()
+    assert row["summary"]["error"] and 0.05 <= took(row) < 30
+
+
+def test_waiting_for_another_run_is_not_part_of_the_run(gpath, yt):
+    release, holder = hold_lock_in_thread()
+    threading.Timer(0.3, release.set).start()
+    before = datetime.now().astimezone()
+    out = jobs.run_now("timer", make_client=lambda: (yt, yt.meter), wait=5)
+    holder.join(5)
+    [row] = runs()
+    assert out.status == "done"
+    assert datetime.fromisoformat(row["started_at"]) - before >= timedelta(seconds=0.25)
 
 
 def test_recent_runs_newest_first_with_limit(gpath, yt):

@@ -46,6 +46,12 @@ HOLD_MAX = timedelta(days=7)
 HELD_STATES = ("upcoming", "live")
 
 
+def clock_from(start: datetime) -> Callable[[], datetime]:
+    """A clock that reads `start` now and moves on with real time, unaffected by changes to the system clock."""
+    began = time.monotonic()
+    return lambda: start + timedelta(seconds=time.monotonic() - began)
+
+
 def quota_day(now: datetime) -> str:
     return now.astimezone(QUOTA_TZ).date().isoformat()
 
@@ -288,14 +294,16 @@ def run(
     trigger: str | None = None,
     run_id: int | None = None,
     max_filed: int = 0,
+    clock: Callable[[], datetime] | None = None,
 ) -> Report:
     """Execute one run. In a dry run `state` must be a throwaway copy. Quota used is persisted even on failure.
 
     `max_filed` limits how many newly found videos one run files (0: no limit); see _limit.
 
     `run_id` is a runs row the caller already started (jobs.run_now starts it before sign-in); without one a real
-    run starts its own.
+    run starts its own. `clock` tells the time the run ends; the caller passes the one it started with that row.
     """
+    clock = clock or clock_from(now)
     day = quota_day(now)
     report = Report(dry_run=dry_run, budget=budget)
     ctx = _Ctx(yt, state, meter, now, day, report, sleep)
@@ -317,7 +325,7 @@ def run(
         report.orphaned = sum(1 for _v, pid, _c, _a in state.pending_rows() if pid not in _destinations(graph))
         report.units_today = state.quota_used(day)
         if not dry_run:
-            state.finish_run(run_id, now, _summary(report, trigger))
+            state.finish_run(run_id, clock(), _summary(report, trigger))
     return report
 
 
