@@ -376,15 +376,6 @@ def test_error_mapping_for_duplicates_and_full_playlists():
     assert isinstance(_map_error(http_error(403, "playlistContainsMaximumNumberOfVideos"), "x"), PlaylistFullError)
 
 
-def test_preview_node_is_read_only(state):
-    snap = State.throwaway_copy()
-    snap.mark_channel_known(CH, KNOWN_SINCE)
-    passing = runner.preview_node(keyword_graph("v1"), "kw", FakeYT(), snap, NOW, fetcher(["v1", "v2"]), 0)
-    snap.close()
-    assert [v.video_id for v in passing] == ["v1"]
-    assert state.seen(["v1", "v2"]) == set()
-
-
 # --- CLI ---
 
 def test_cli_auth_expired_exit_2(monkeypatch, capsys):
@@ -395,6 +386,60 @@ def test_cli_auth_expired_exit_2(monkeypatch, capsys):
     assert cli.main(["run", "--graph", "graphs/example.yaml"]) == 2
     err = capsys.readouterr().err
     assert err.count("\n") == 1 and "expired or was revoked" in err and "7 days" in err
+
+
+def table_counts(s):
+    tables = [r[0] for r in s._db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
+    return {t: s._db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
+
+
+def only_quota_was_written(units):
+    """The real state holds `units` in the quota log and nothing else."""
+    s = State()
+    try:
+        rows = s._db.execute("SELECT units FROM quota_log").fetchall()
+        return rows == [(units,)] and {t for t, n in table_counts(s).items() if n} == {"quota_log"}
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("command", [["run", "--dry-run"], ["preview", "--node", "s"]])
+def test_cli_dry_run_and_preview_count_their_quota(monkeypatch, capsys, tmp_path, state, command):
+    gpath = tmp_path / "g.json"
+    gpath.write_text(json.dumps({"version": 1, "nodes": [
+        {"id": "s", "type": "source.subscriptions"},
+        {"id": "d", "type": "destination.playlist", "params": {"playlist_id": PL1}}],
+        "edges": [{"from": "s", "to": "d"}]}))
+    today = runner.quota_day(datetime.now(timezone.utc))
+    state.add_quota(today, 100)
+    before = table_counts(state)
+    yt = FakeYT(subs=[CH])
+    monkeypatch.setattr(cli, "_client", lambda: (yt, yt.meter))
+    monkeypatch.setattr(runner, "fetch_url", fetcher(["v1", "v2"]))
+    assert cli.main([command[0], "--graph", str(gpath), *command[1:]]) == 0
+    assert yt.meter.total > 0 and state.quota_used(today) == 100 + yt.meter.total
+    assert table_counts(state) == before and state.seen(["v1", "v2"]) == set()  # nothing but the units
+    capsys.readouterr()
+
+
+def test_cli_dry_run_that_fails_still_counts_its_quota(monkeypatch, capsys, tmp_path):
+    gpath = tmp_path / "g.json"
+    gpath.write_text(json.dumps({"version": 1, "nodes": [
+        {"id": "s", "type": "source.channel", "params": {"channel_id": CH}},
+        {"id": "d", "type": "destination.playlist", "params": {"playlist_id": PL1}}],
+        "edges": [{"from": "s", "to": "d"}]}))
+    yt = FakeYT()
+
+    def broken(ids):
+        yt._read("videos")
+        raise YouTubeError("YouTube API error 400 during videos.list.")
+
+    yt.videos = broken
+    monkeypatch.setattr(cli, "_client", lambda: (yt, yt.meter))
+    monkeypatch.setattr(runner, "fetch_url", fetcher(["v1"]))
+    assert cli.main(["run", "--graph", str(gpath), "--dry-run", "--backfill", "5"]) == 1
+    assert only_quota_was_written(2)
+    capsys.readouterr()
 
 
 def test_cli_dry_run_and_preview_end_to_end(monkeypatch, capsys, tmp_path):
@@ -408,9 +453,11 @@ def test_cli_dry_run_and_preview_end_to_end(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(runner, "fetch_url", fetcher(["v1"]))
     assert cli.main(["run", "--graph", str(gpath), "--dry-run", "--backfill", "5"]) == 0
     assert "DRY RUN" in capsys.readouterr().out
-    assert yt.inserts == [] and not (settings.data_dir / "state.db").exists()
+    assert yt.inserts == [] and only_quota_was_written(yt.meter.total)
+    assert cli.main(["run", "--graph", str(gpath)]) == 0  # now v1 has been seen
+    capsys.readouterr()
     assert cli.main(["preview", "--graph", str(gpath), "--node", "s"]) == 0
-    assert "v1" in capsys.readouterr().out
+    assert "1 pass, 0 drop" in (out := capsys.readouterr().out) and "v1  title v1" in out
     assert cli.main(["preview", "--graph", str(gpath), "--node", "nope"]) == 1
     capsys.readouterr()
 
@@ -678,14 +725,12 @@ def test_held_video_is_given_up_after_seven_days(state):
     assert state.kv_get(runner.HOLD_KEY + "v1") is None
 
 
-def test_dry_run_and_preview_hold_the_same_videos(state):
+def test_dry_run_holds_videos_that_have_not_aired(state):
     yt = FakeYT()
     yt.live = {"v1": "upcoming"}
     r = go(graph(), yt, state, ["v1", "v2"], dry_run=True)
     assert r.held == 1 and sum(r.projected.values()) == 1 and yt.inserts == []
     assert "Held until they air: 1" in runner.render(r)
-    shown = runner.preview_node(graph(), "d0", yt, state, NOW, fetcher(["v1", "v2"]), 0)
-    assert [v.video_id for v in shown] == ["v2"]
 
 
 def test_no_shorts_node_files_a_short_ordinary_video_and_drops_a_real_short(state):

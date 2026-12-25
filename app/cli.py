@@ -1,13 +1,15 @@
 """Command line entry: python -m app.cli <auth|whoami|playlists|channels|run|preview|serve|snapshots|restore>."""
 import argparse
 import sys
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterator
 
 import httplib2
 from google.auth.exceptions import TransportError
 
-from app import auth, jobs, snapshots
+from app import auth, jobs, preview, snapshots
 from app import run as runner
 from app.config import settings
 from app.graph import GraphError, NotImplementedInThisVersion, load_graph
@@ -21,6 +23,19 @@ TIMER_LOCK_WAIT = 120.0  # seconds a real run waits for the run lock before exit
 
 def _client() -> tuple[RealYouTube, QuotaMeter]:
     return jobs.real_client()
+
+
+@contextmanager
+def _charged_client(now: datetime) -> Iterator[tuple[RealYouTube, QuotaMeter]]:
+    """A client for a dry run or preview, which work on a throwaway state: its units, also those of a failed call,
+    are added to today's quota log. Nothing else reaches the real state."""
+    yt, meter = _client()
+    try:
+        yield yt, meter
+    finally:
+        if meter.total:
+            with closing(State()) as state:
+                state.add_quota(runner.quota_day(now), meter.total)
 
 
 def cmd_auth(_: argparse.Namespace) -> int:
@@ -93,16 +108,13 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def _dry_run(graph, args: argparse.Namespace) -> int:
-    yt, meter = _client()
-    state = State.throwaway_copy()
-    try:
+    now = datetime.now(timezone.utc)
+    with _charged_client(now) as (yt, meter), closing(State.throwaway_copy()) as state:
         report = runner.run(
-            graph, yt, state, meter, datetime.now(timezone.utc), settings.daily_quota_budget,
+            graph, yt, state, meter, now, settings.daily_quota_budget,
             allow_any_playlist=settings.allow_any_playlist, dry_run=True, backfill=args.backfill, fetch=runner.fetch_url,
             max_filed=settings.max_filed_per_run,
         )
-    finally:
-        state.close()
     print(runner.render(report))
     return 1 if report.config_errors else 0
 
@@ -114,16 +126,13 @@ def cmd_preview(args: argparse.Namespace) -> int:
     if args.node not in graph.nodes:
         print(f"Error: node {args.node!r} is not in the graph", file=sys.stderr)
         return 1
-    yt, meter = _client()
-    state = State.throwaway_copy()
-    try:
-        passing = runner.preview_node(graph, args.node, yt, state, datetime.now(timezone.utc), runner.fetch_url, args.backfill)
-    finally:
-        state.close()
-    print(f"{len(passing)} recent video(s) pass node {args.node}:")
-    for v in passing:
-        print(f"  {v.video_id}  {v.title}")
-    print(f"Read-only. Quota used by this preview: {meter.total} units (RSS is free).")
+    now = datetime.now(timezone.utc)
+    with _charged_client(now) as (yt, meter), closing(State.throwaway_copy()) as state:
+        result = preview.preview(
+            graph, yt, state, now, runner.fetch_url, args.backfill, max_filed=settings.max_filed_per_run
+        )
+    print(preview.render_node(result, args.node))
+    print(f"Read-only. This preview used {meter.total} quota units (RSS is free), counted in today's total.")
     return 0
 
 
@@ -217,7 +226,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--graph", help="graph file (run, preview)")
     parser.add_argument("--dry-run", action="store_true", help="run: read-only preview, writes nothing")
     parser.add_argument("--node", help="preview: node id to test")
-    parser.add_argument("--backfill", type=int, default=None, help="newest videos to take from a channel on its first run")
+    parser.add_argument("--backfill", type=int, default=None, 
+                        help="run: newest videos to file from a channel on its first run (default 0); "
+                        "preview: newest videos to test per channel (default 10, at most 15)")
     parser.add_argument("--snapshot", type=int, help="snapshots: print this one; restore: the snapshot to go back to")
     parser.add_argument("--apply", action="store_true", help="restore: really change the playlist")
     args = parser.parse_args(argv)
@@ -228,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "preview" and not args.node:
         parser.error("--node is required")
     if args.backfill is None:
-        args.backfill = 10 if args.command == "preview" else 0
+        args.backfill = preview.PER_CHANNEL if args.command == "preview" else 0
     try:
         return COMMANDS[args.command](args)
     except auth.AuthExpiredError:

@@ -1,7 +1,12 @@
 # youtube-playlist-sorter
 
-Draw a flow chart of channels, filters and playlists, and a daily job runs it: new videos from the channels I care
-about get filtered by what they're actually about and land in the right YouTube playlist automatically.
+Draw a flow chart of channels, filters and playlists, and a scheduled job runs it: new videos from the channels I care
+about are filtered by title, description, tags, length, age and type, and land in the right YouTube playlist
+automatically.
+
+![The Rules tab after a Preview: each node shows how many recent videos pass and drop there, and the open Keywords node lists them with the reason](docs/rules-preview.png)
+
+*The Rules tab after a Preview, with made-up channels and videos.*
 
 ## How it works
 
@@ -11,17 +16,31 @@ about get filtered by what they're actually about and land in the right YouTube 
 | Filter | Passes or drops videos | Keyword include/exclude, regex, duration, skip Shorts, age, skip live streams |
 | Destination | Adds the video to a playlist | Topic playlists |
 
-The graph is the config, a YAML file. Every run can be previewed with a dry run before anything is written to
-YouTube. A later version adds a visual editor and LLM-based filtering and routing (see Roadmap).
+The graph is the config, a YAML file. Edit it by hand or draw it in the web UI. A scheduled run reads each channel's
+RSS feed, sends the uploads it has not seen before through the graph, and adds the ones that reach a playlist to it.
+Nothing is written to YouTube by a preview or a dry run.
+
+The web UI is a small page for phone and desktop with three tabs:
+
+- **Queue** shows one playlist you pick as your watch queue. Ticking a video removes it from that playlist.
+- **Rules** is the graph editor (React Flow). **Preview** tries the edited rules on each channel's latest videos and
+  shows, per node, which pass and drop and why. **Save** puts the rules into use.
+- **Activity** shows today's quota use, the recent runs with how long each took and what it filed, and any errors.
+
+**Check now**, in the Queue tab, starts a run right away.
 
 ## Setup
 
-Prerequisites: Windows, Python 3.12 with [uv](https://docs.astral.sh/uv/), and the Google account that owns the
-playlists.
+Prerequisites: Python 3.12 with [uv](https://docs.astral.sh/uv/), and the Google account that owns the playlists.
 
 ```bash
 py -3.12 -m uv sync
 ```
+
+There are two ways to run it. On a Windows PC, follow this section and then
+[Daily schedule](#daily-schedule-windows-task-scheduler). On a Linux server with the web UI, do the same sign-in on
+your PC first, then follow [docs/REMOTE.md](docs/REMOTE.md). The commands here are for Windows; on Linux or macOS
+type `uv` in place of `py -3.12 -m uv`. The tests run on Windows and Linux. macOS is untested.
 
 ### Google Cloud project
 
@@ -78,11 +97,15 @@ py -3.12 -m uv run python -m app.cli run --graph graphs\mine.yaml [--dry-run] [-
 py -3.12 -m uv run python -m app.cli preview --graph graphs\mine.yaml --node <node id>
 py -3.12 -m uv run python -m app.cli snapshots [--snapshot ID]        # saved playlist states, or the items of one
 py -3.12 -m uv run python -m app.cli restore --snapshot ID [--apply]  # put a playlist back to a saved state
+py -3.12 -m uv run python -m app.cli serve                            # the web UI, on 127.0.0.1:8765
 ```
+
+`serve` needs the page built once (`npm ci` and `npm run build` in `web/`, Node 22) and a sign-in method set up as in
+[docs/REMOTE.md](docs/REMOTE.md).
 
 ## Writing a graph
 
-A graph is a YAML or JSON file with `nodes` and `edges`. Copy [graphs/example.yaml](graphs/example.yaml) to
+Draw it in the Rules tab, or write it by hand: a graph is a YAML or JSON file with `nodes` and `edges`. Copy [graphs/example.yaml](graphs/example.yaml) to
 `graphs/mine.yaml` (git ignores that name) and edit it. Every node type:
 
 ```yaml
@@ -138,22 +161,33 @@ Find the ids with the tool: `channels` prints the `UC...` channel id of each sub
 The first time a channel is seen, its current feed is marked as seen so the back catalogue is not filed. Pass
 `--backfill 5` to take the newest five videos of each new channel instead.
 
-## Dry run first
+## Preview and dry run
 
 ```bash
 py -3.12 -m uv run python -m app.cli run --graph graphs\mine.yaml --dry-run
 py -3.12 -m uv run python -m app.cli preview --graph graphs\mine.yaml --node recipes
 ```
 
-`run --dry-run` works on a throwaway copy of the state and never inserts. It prints, per node, how many videos passed
-and dropped with up to three example titles, the projected filings per playlist, and the quota a real run would
-spend. `preview` lists the recent videos that pass one node, so a keyword list can be tuned before it is wired to a
-playlist. Both still make read calls, which cost a few quota units.
+They answer different questions, and neither writes to YouTube or marks a video as seen.
+
+- **`run --dry-run`: what would the next run do?** Only videos no run has handled yet count, so right after a run it
+  shows little or nothing. It prints, per node, how many videos passed and dropped with up to three example titles,
+  the projected filings per playlist, and the quota a real run would spend.
+- **`preview`, and Preview in the Rules tab: what do these rules let through?** It takes the newest 10 videos of each
+  channel, already handled or not, and lists the ones that pass and drop at a node with the reason, so a filter can be
+  tuned at any time. Videos no run has handled yet are marked "new". Saving new rules does not file the
+  others, even if they match. `--backfill N` changes the 10 on the command line; a feed holds at most 15.
+
+Both make read calls, which cost quota and are added to the day's count. A preview of 50 channels costs about 60
+units, and up to 100 more when their feeds are down.
 
 ## Quota
 
 YouTube gives each project 10,000 units a day, reset at midnight Pacific time. The tool counts its own usage in SQLite
-per Pacific day and stops inserting before the budget (default 8000), so a bad day cannot lock the project out.
+per Pacific day and stops inserting before the budget (default 8000), so a bad day cannot lock the project out. Runs,
+previews, dry runs, `restore` and the web UI are counted (`whoami`, `playlists` and `channels`, a unit or a few each,
+are not). The count is in the `state.db` of the machine that made the calls, so a dry run on the laptop does not show
+on a server's meter.
 
 | Call | Cost |
 | --- | --- |
@@ -164,7 +198,9 @@ per Pacific day and stops inserting before the budget (default 8000), so a bad d
 | `channels.list` + `playlistItems.list` (uploads fallback, per channel) | 2 units |
 | `playlistItems.list` (check after a crash) | 1 unit |
 | `playlistItems.list` (a channel's Shorts list, only when the graph has a Shorts filter) | 1 unit per channel with a new video of 3 minutes or less |
+| `playlistItems.list` (a playlist's snapshot before a run adds to it, or the Queue tab) | 1 unit per 50 items |
 | `playlistItems.insert` | 50 units |
+| `playlistItems.delete` (a tick in the Queue tab, or `restore`) | 50 units |
 
 A worked day: 150 subscriptions, about 60 new uploads, 25 of them match a rule.
 
@@ -180,9 +216,12 @@ run summary shows the units used this run and today.
 
 ## Safety
 
-- **Insert-only runs.** The only write a run makes is `playlistItems.insert`. It never edits videos, playlists or
-  subscriptions, and never calls `search.list`. Items are deleted in two places only: a tick in the Queue tab (the
-  saved queue playlist only) and `restore`, which you start yourself.
+- **Runs only add.** The only write a run makes is `playlistItems.insert`. It never edits videos, playlists or
+  subscriptions, and never calls `search.list`.
+- **Two things delete, and you start both.** `playlistItems.delete` removes an item from a playlist, never a video.
+  It is called by a tick in the Queue tab, only for an item YouTube lists in the saved queue playlist, and
+  by `restore --apply` on the command line, only for items added since the snapshot to a playlist you own. No
+  scheduled run deletes anything.
 - **A snapshot before every change.** Just before a run adds to a playlist, a tick removes from the queue or a
   restore starts, the playlist's item list is saved in the state database (the newest 100 per playlist; an unchanged
   playlist is not saved twice). It costs 1 quota unit per 50 items for a run and nothing for a tick. If a run cannot
@@ -200,8 +239,9 @@ run summary shows the units used this run and today.
   YouTube could add the same video twice. It is the one gap the duplicate check cannot close.
 - **Full playlists.** A playlist that hits YouTube's 5000-item limit is skipped for 24 hours and its filings stay
   queued.
-- **Token storage.** The refresh token lives in the Windows Credential Manager through `keyring`, never in a file,
-  the repo or the logs.
+- **Token storage.** On a PC the refresh token lives in the system keychain through `keyring` (the Windows Credential
+  Manager on Windows). On the server it is a `systemd-creds` file, encrypted with that machine's key and decrypted
+  only for the services that need it. It is never in the repo or the logs.
 - **Revoking access.** Remove the app at https://myaccount.google.com/permissions. The next run then tells you to run
   `auth` again.
 
@@ -238,8 +278,8 @@ revoked, run `auth` again.
 ## Running on a server
 
 The web UI and the scheduled runs can live on a small Linux VM, so they work with the laptop off. A systemd service
-serves the page on `127.0.0.1`, a systemd timer runs the sort every 6 hours, `tailscale serve` publishes it as HTTPS
-on the tailnet (never Funnel), and the secrets are encrypted with `systemd-creds`. The kit is in `deploy/`
+serves the page on `127.0.0.1`, a systemd timer runs the sort (every 6 hours unless you change it), `tailscale serve`
+publishes it as HTTPS on the tailnet (never Funnel), and the secrets are encrypted with `systemd-creds`. The kit is in `deploy/`
 (`setup.sh` on the VM, `push.sh` from Git Bash on the laptop, and the unit files). Setup, the security model, checks
 and how to revoke everything: [docs/REMOTE.md](docs/REMOTE.md).
 
@@ -268,9 +308,8 @@ and `tests/test_e2e.py` runs the example graph through a dry run, a run, a repea
 
 ## Roadmap
 
-- A visual editor on React Flow to draw the graph instead of writing YAML (Tier 3).
 - An LLM filter and router node that sorts by what a video is about, with a Review playlist for low-confidence
-  videos (Tier 4). The graph format already reserves `filter.llm` and `router.llm`.
+  videos. The graph format already reserves `filter.llm` and `router.llm`.
 
 ## License
 

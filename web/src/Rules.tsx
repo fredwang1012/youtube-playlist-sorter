@@ -1,6 +1,7 @@
 // Rules tab: the rule graph on a React Flow canvas. Edits stay local until Save, which the server validates with
-// the same loader the CLI uses; Preview runs a dry run of the edited graph without saving it.
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+// the same loader the CLI uses; Preview tries the edited graph on each channel's latest videos without saving it, and
+// each node then lists what passes and drops there.
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import {
   addEdge,
   Background,
@@ -19,6 +20,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/style.css";
 import { api, type Playlist } from "./api";
+import { duration, relative } from "./format";
 import {
   FIELD_CHOICES,
   fromFlow,
@@ -31,8 +33,9 @@ import {
   type Params,
   type RuleNode,
 } from "./graphModel";
+import { nodeResult, rulesKey, type NodeResult, type NodeVideo, type PreviewResponse } from "./preview";
 
-type Sheet = "add" | "node" | "settings" | "result" | null;
+type Sheet = "add" | "node" | "settings" | "result" | "preview" | null;
 
 const TOAST_MS = 2000; // a little longer than the 1.8 s fade
 // React Flow 13 reads a bare number as pixels. 8% of each side is what the old `padding: 0.2` came to.
@@ -42,7 +45,16 @@ interface Result {
   title: string;
   errors: string[];
   warnings: string[];
-  report?: string;
+}
+
+interface Tested {
+  data: PreviewResponse;
+  key: string; // rulesKey of the graph it was run on
+}
+
+function tally({ passed, dropped }: NodeResult, type: string): string {
+  if (specFor(type)?.group === "destination") return `${passed.length} match`;
+  return dropped.length ? `${passed.length} pass · ${dropped.length} drop` : `${passed.length} pass`;
 }
 
 const NAMED_NODE = /node '([^']+)'|(?:source|destination) '([^']+)'/g;
@@ -81,6 +93,7 @@ function RuleNodeView({ id, data, selected }: NodeProps<RuleNode>) {
       <div className="rnode-kind">{spec?.label ?? data.type}</div>
       <div className="rnode-id">{id}</div>
       {summary(data.type, data.params) && <div className="rnode-sum">{summary(data.type, data.params)}</div>}
+      {typeof data.tally === "string" && <div className="rnode-tally">{data.tally}</div>}
       {group !== "destination" && <Handle type="source" position={Position.Bottom} />}
     </div>
   );
@@ -110,6 +123,8 @@ function Editor({ active }: { active: boolean }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
   const [result, setResult] = useState<Result | null>(null);
+  const [tested, setTested] = useState<Tested | null>(null);
+  const nodePreview = useRef<HTMLElement>(null); // the lists below the open node's form
   const [busy, setBusy] = useState<"save" | "preview" | null>(null);
   const [playlists, setPlaylists] = useState<Playlist[] | null>(null);
   const [badNodes, setBadNodes] = useState<Set<string>>(new Set());
@@ -132,6 +147,7 @@ function Editor({ active }: { active: boolean }) {
       }
       setDirty(false);
       setBadNodes(new Set());
+      setTested(null);
       setLoaded(true);
       requestAnimationFrame(() => flow.fitView(FIT));
     } catch (err) {
@@ -164,9 +180,16 @@ function Editor({ active }: { active: boolean }) {
     // only when the tab is shown again; refitting on every edit would fight the user
   }, [active]);
 
+  const key = useMemo(() => rulesKey(fromFlow(nodes, edges, settings, version)), [nodes, edges, settings, version]);
+  const fresh = tested !== null && tested.key === key; // false once a rule changed after the preview
+
   const shownNodes = useMemo(
-    () => nodes.map((n) => (badNodes.has(n.id) ? { ...n, data: { ...n.data, bad: true } } : n)),
-    [nodes, badNodes],
+    () => nodes.map((n) => {
+      const bad = badNodes.has(n.id);
+      if (!bad && !fresh) return n;
+      return { ...n, data: { ...n.data, bad, tally: fresh ? tally(nodeResult(tested.data, n.id), n.data.type) : undefined } };
+    }),
+    [nodes, badNodes, fresh, tested],
   );
 
   const onNodesChange = useCallback((changes: NodeChangeset<RuleNode>) => {
@@ -252,17 +275,19 @@ function Editor({ active }: { active: boolean }) {
 
   async function preview() {
     setBusy("preview");
+    const graph = doc();
     try {
-      const { report } = await api.preview(doc());
+      const data = await api.preview(graph);
       setBadNodes(new Set());
-      setResult({ title: "Preview (dry run, nothing saved)", errors: [], warnings: [], report });
+      setTested({ data, key: rulesKey(graph) });
+      setSheet((s) => (s === "node" ? s : "preview")); // an open node shows its new lists, so a filter can be tuned
     } catch (err) {
       const errors = errorsOf(err);
       setBadNodes(namedNodes(errors));
       setResult({ title: "Preview refused", errors, warnings: [] });
+      setSheet("result");
     } finally {
       setBusy(null);
-      setSheet("result");
     }
   }
 
@@ -404,6 +429,11 @@ function Editor({ active }: { active: boolean }) {
 
       {sheet === "node" && node && (
         <SheetPanel title={specFor(node.data.type)?.label ?? node.data.type} onClose={() => setSheet(null)}>
+          {tested && fresh && (
+            <button type="button" className="link small preview-jump" onClick={() => nodePreview.current?.scrollIntoView()}>
+              Preview: {tally(nodeResult(tested.data, node.id), node.data.type)}
+            </button>
+          )}
           <NodeForm
             key={node.id}
             node={node}
@@ -411,6 +441,30 @@ function Editor({ active }: { active: boolean }) {
             onParams={(p) => updateParams(node.id, p)}
             onRename={(to) => renameNode(node.id, to)}
             onDelete={() => deleteNode(node.id)}
+          />
+          {tested && (
+            <NodePreview
+              ref={nodePreview}
+              result={nodeResult(tested.data, node.id)}
+              type={node.data.type}
+              fresh={fresh}
+              onAll={() => setSheet("preview")}
+            />
+          )}
+        </SheetPanel>
+      )}
+
+      {sheet === "preview" && tested && (
+        <SheetPanel title="Preview" onClose={() => setSheet(null)}>
+          <PreviewSummary
+            data={tested.data}
+            nodes={nodes}
+            fresh={fresh}
+            onNode={(id) => {
+              setSelected(id);
+              setSheet("node");
+              requestAnimationFrame(() => nodePreview.current?.scrollIntoView());
+            }}
           />
         </SheetPanel>
       )}
@@ -424,7 +478,6 @@ function Editor({ active }: { active: boolean }) {
           {result.warnings.length > 0 && (
             <ul className="warn-list">{result.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>
           )}
-          {result.report !== undefined && <pre className="report">{result.report}</pre>}
         </SheetPanel>
       )}
     </div>
@@ -436,6 +489,105 @@ function errorsOf(err: unknown): string[] {
     return err.errors.map(String);
   }
   return [err instanceof Error ? err.message : String(err)];
+}
+
+const STALE = "The rules changed since this preview. Press Preview to test them again.";
+
+const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
+
+function PreviewSummary({ data, nodes, fresh, onNode }: {
+  data: PreviewResponse;
+  nodes: RuleNode[];
+  fresh: boolean;
+  onNode: (id: string) => void;
+}) {
+  const unhandled = data.videos.filter((v) => v.new).length;
+  return (
+    <div className="preview">
+      {!fresh && <p className="notice info" role="status">{STALE}</p>}
+      <p className="small">
+        Tried on {plural(data.videos.length, "recent video")}, up to {data.per_channel} from{" "}
+        {data.channels === 1 ? "1 channel" : `each of ${data.channels} channels`}. Nothing was filed or saved.
+        This used {plural(data.units, "quota unit")}.
+      </p>
+      <p className="small">
+        {unhandled ? `${unhandled} of them ${unhandled === 1 ? "is" : "are"} new, for the next run to sort.` : "None of them is new."}
+        {" "}Runs never go back to the others, so saving these rules won't file them.
+      </p>
+      {data.notes.length > 0 && <ul className="warn-list">{data.notes.map((n, i) => <li key={i}>{n}</li>)}</ul>}
+      <h3>Per node</h3>
+      <ul className="preview-nodes">
+        {nodes.map((n) => (
+          <li key={n.id}>
+            <button type="button" className="preview-node" onClick={() => onNode(n.id)}>
+              <span>{n.id}</span>
+              <span className="muted">{tally(nodeResult(data, n.id), n.data.type)}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      {data.held.length > 0 && (
+        <details>
+          <summary>{data.held.length} not aired yet, sorted once {data.held.length === 1 ? "it has" : "they have"}</summary>
+          <ul className="preview-videos">
+            {data.held.map((v) => <li key={v.id}><VideoLink id={v.id} title={v.title} /></li>)}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function NodePreview({ ref, result, type, fresh, onAll }: {
+  ref: Ref<HTMLElement>;
+  result: NodeResult;
+  type: string;
+  fresh: boolean;
+  onAll: () => void;
+}) {
+  const group = specFor(type)?.group ?? "filter";
+  const { passed, dropped } = result;
+  return (
+    <section className="preview" aria-label="Preview at this node" ref={ref}>
+      <div className="preview-head">
+        <h3>Preview</h3>
+        <button type="button" className="link small" onClick={onAll}>All nodes</button>
+      </div>
+      {!fresh && <p className="notice info" role="status">{STALE}</p>}
+      {passed.length + dropped.length === 0 && <p className="muted small">No recent video reached this node.</p>}
+      <VideoList title={group === "destination" ? "Match" : "Pass"} rows={passed} reasons={group === "filter"} />
+      <VideoList title="Drop" rows={dropped} reasons />
+    </section>
+  );
+}
+
+function VideoList({ title, rows, reasons }: { title: string; rows: NodeVideo[]; reasons: boolean }) {
+  if (!rows.length) return null;
+  return (
+    <details open>
+      <summary>{title} ({rows.length})</summary>
+      <ul className="preview-videos">
+        {rows.map(({ video, reason }) => (
+          <li key={video.id}>
+            <VideoLink id={video.id} title={video.title} />
+            <span className="muted">
+              {duration(video.duration_seconds)} · {relative(video.published_at)}
+              {video.new && <> · <strong>new</strong></>}
+            </span>
+            {reasons && <span className="muted">{reason}</span>}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+function VideoLink({ id, title }: { id: string; title: string }) {
+  return (
+    <a href={`https://www.youtube.com/watch?v=${encodeURIComponent(id)}`} target="_blank" rel="noreferrer">
+      {title || "(untitled)"}
+    </a>
+  );
 }
 
 function SheetPanel({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {

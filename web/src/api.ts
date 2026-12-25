@@ -1,6 +1,7 @@
 // Calls to the server's /api routes. Every call is same-origin with the session cookie; a 401 means the session
 // is gone, so the page goes to the sign-in route instead of showing a broken view.
 import type { GraphDoc } from "./graphModel";
+import type { PreviewResponse } from "./preview";
 
 export class ApiError extends Error {
   status: number;
@@ -127,5 +128,5 @@ export const api = {
   activity: () => request<Activity>("GET", "/api/activity"),
   graph: () => request<{ graph: GraphDoc | null }>("GET", "/api/graph"),
   saveGraph: (graph: GraphDoc) => request<{ ok: true; warnings: string[] }>("PUT", "/api/graph", { graph }),
-  preview: (graph: GraphDoc) => request<{ report: string }>("POST", "/api/graph/preview", { graph }),
+  preview: (graph: GraphDoc) => request<PreviewResponse>("POST", "/api/graph/preview", { graph }),
 };

@@ -114,19 +114,50 @@ def detect_new(
         result.ignored_old.extend(old)
         pending.extend(fresh)
 
-    if pending:
-        unique = list(dict.fromkeys(e.video_id for e in pending))  # the same video can appear in two feeds
-        by_id = {v["id"]: v for v in yt.videos(unique)}  # batched at 50 by the wrapper
-        channel_of = {e.video_id: e.channel_id for e in pending}
-        for vid in unique:
-            if vid not in by_id:
-                # private or deleted since upload: mark seen here so it is not re-requested every run
-                result.dropped.append(vid)
-                state.mark_seen(vid, channel_of[vid], now())
-        result.videos = [to_video(by_id[vid]) for vid in unique if vid in by_id]
-        if need_shorts:
-            result.videos = _mark_shorts(result.videos, yt, result)
+    result.videos, missing = _enrich(pending, yt)
+    channel_of = {e.video_id: e.channel_id for e in pending}
+    for vid in missing:  # marked seen here so it is not re-requested every run
+        result.dropped.append(vid)
+        state.mark_seen(vid, channel_of[vid], now())
+    if need_shorts:
+        result.videos = _mark_shorts(result.videos, yt, result)
     return result
+
+
+def detect_latest(
+    channel_ids: list[str], yt: YouTubeAPI, per_channel: int, fetch: Fetcher = fetch_url, need_shorts: bool = False
+) -> Detection:
+    """The newest `per_channel` uploads of each channel, whether or not a run has seen them. For previews.
+
+    It takes no state, so it cannot mark anything. A working feed holds a channel's newest 15, so asking for more
+    gets 15. Errors are handled as in detect_new.
+    """
+    result = Detection()
+    entries: list[FeedEntry] = []
+    for ch in channel_ids:
+        try:
+            try:
+                listed = fetch_feed(ch, fetch)
+            except RssError:
+                listed = _playlist_entries(yt, ch, per_channel)
+                result.fallback_channels.append(ch)
+        except (NotFoundError, ForbiddenError) as err:
+            result.errors.append((ch, type(err).__name__))
+            continue
+        entries.extend(sorted(listed, key=lambda e: e.published, reverse=True)[:per_channel])
+    result.videos, result.dropped = _enrich(entries, yt)
+    if need_shorts:
+        result.videos = _mark_shorts(result.videos, yt, result)
+    return result
+
+
+def _enrich(entries: list[FeedEntry], yt: YouTubeAPI) -> tuple[list[Video], list[str]]:
+    """The entries as full videos, and the ids videos.list no longer returns (private or deleted since upload)."""
+    if not entries:
+        return [], []
+    unique = list(dict.fromkeys(e.video_id for e in entries))  # the same video can appear in two feeds
+    by_id = {v["id"]: v for v in yt.videos(unique)}  # batched at 50 by the wrapper
+    return [to_video(by_id[vid]) for vid in unique if vid in by_id], [vid for vid in unique if vid not in by_id]
 
 
 def _mark_shorts(videos: list[Video], yt: YouTubeAPI, result: Detection) -> list[Video]:

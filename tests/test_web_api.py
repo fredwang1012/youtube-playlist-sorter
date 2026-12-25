@@ -1,5 +1,4 @@
 """The JSON API behind the web UI: queue and ticks, runs and activity, settings, and the rule graph editor."""
-import hashlib
 import logging
 import os
 import threading
@@ -20,6 +19,15 @@ from tests.test_web_auth import api, env, web_settings  # noqa: F401 - fixtures
 
 def db():
     return State(settings.data_dir / "state.db")
+
+
+def state_dump():
+    """Every table of the real state database, row by row."""
+    s = db()
+    tables = [r[0] for r in s._db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
+    dump = {t: s._db.execute(f"SELECT * FROM {t}").fetchall() for t in tables}
+    s.close()
+    return dump
 
 
 def with_queue(e, playlist_id=PLB, n=2):
@@ -232,22 +240,53 @@ def test_put_graph_failed_write_keeps_old_file(api, saved_graph, monkeypatch):
     assert [p.name for p in settings.graph_path.parent.iterdir()] == ["mine.yaml"]
 
 
+def preview(api, doc):
+    return api.client.post("/api/graph/preview", json={"graph": doc}, headers=WRITE)
+
+
 def test_preview_writes_nothing(api, saved_graph):
     s = db()
     s.mark_channel_known(CH, KNOWN_SINCE)  # not a first run, so the preview would file v1
     s.close()
-    state_file = settings.data_dir / "state.db"
-    before = hashlib.sha256(state_file.read_bytes()).hexdigest()
+    spent, before = api.yt.meter.total, state_dump()
     r = api.client.post("/api/graph/preview", json={"graph": graph_doc()}, headers=WRITE)
     assert r.status_code == 200
-    report = r.json()["report"]
-    assert "DRY RUN - nothing written. New videos: 1" in report and f"Title {PL1}: 1" in report
-    assert hashlib.sha256(state_file.read_bytes()).hexdigest() == before
+    assert [v["id"] for v in r.json()["videos"]] == ["v1"] and r.json()["videos"][0]["new"] is True
+    units = api.yt.meter.total - spent
+    assert units > 0 and state_dump() == {**before, "quota_log": [(DAY, units)]}  # the units, and nothing else
+    assert api.client.get("/api/activity").json()["quota"]["used_today"] == units
     assert settings.graph_path.read_bytes() == saved_graph
     assert api.yt.inserts == []
-    r = api.client.post("/api/graph/preview", json={"graph": graph_doc(extra_nodes=[{"id": "x", "type": "nope"}])},
-                        headers=WRITE)
+    r = preview(api, graph_doc(extra_nodes=[{"id": "x", "type": "nope"}]))
     assert r.status_code == 422 and any("'x'" in e for e in r.json()["errors"])
+
+
+def test_preview_shows_seen_videos_and_the_reason_at_each_node(api, saved_graph, monkeypatch):
+    s = db()
+    s.mark_channel_known(CH, KNOWN_SINCE)
+    for v in ("v1", "v2"):
+        s.mark_seen(v, CH, NOW)
+    s.close()
+    monkeypatch.setattr(api.deps, "fetch", fetcher(["v1", "v2"]))
+    doc = graph_doc(extra_nodes=[{"id": "kw", "type": "filter.keyword", "params": {"include": ["v1"]}}],
+                    extra_edges=[{"from": "s", "to": "kw"}, {"from": "kw", "to": "d0"}])
+    doc["edges"] = [e for e in doc["edges"] if e != {"from": "s", "to": "d0"}]
+    before = api.yt.meter.total
+    body = preview(api, doc).json()
+    assert set(body) == {"per_channel", "channels", "units", "videos", "held", "notes"}
+    assert body["channels"] == 1 and body["held"] == [] and body["notes"] == []
+    assert body["units"] == api.yt.meter.total - before > 0
+    by_id = {v["id"]: v for v in body["videos"]}
+    assert {k: v for k, v in by_id["v2"].items() if k != "trace"} == {
+        "id": "v2", "title": "title v2", "published_at": "2026-10-29T12:00:00+00:00", "duration_seconds": 600,
+        "new": False}
+    assert [(t["node"], t["outcome"]) for t in by_id["v1"]["trace"]] == [("s", "pass"), ("kw", "pass"), ("d0", "file")]
+    assert by_id["v2"]["trace"][-1] == {"node": "kw", "outcome": "drop", "reason": "no include term matched"}
+
+
+def test_preview_of_a_playlist_that_is_not_mine_names_the_node(api):
+    r = preview(api, graph_doc(OTHER))
+    assert r.status_code == 422 and "'d0'" in r.json()["errors"][0] and "not one of your playlists" in r.json()["errors"][0]
 
 
 def test_preview_applies_the_per_run_limit(api, saved_graph, monkeypatch):
@@ -256,8 +295,8 @@ def test_preview_applies_the_per_run_limit(api, saved_graph, monkeypatch):
     s.close()
     monkeypatch.setattr(settings, "max_filed_per_run", 1)
     monkeypatch.setattr(api.deps, "fetch", fetcher(["v1", "v2"]))
-    report = api.client.post("/api/graph/preview", json={"graph": graph_doc()}, headers=WRITE).json()["report"]
-    assert f"Title {PL1}: 1" in report and "more than the limit of 1" in report
+    [note] = preview(api, graph_doc()).json()["notes"]
+    assert "2 new videos" in note and "limit of 1 per run" in note
 
 
 def test_preview_reserved_node_is_422(api):

@@ -1,7 +1,7 @@
 // Activity tab: today's quota and the recent runs, newest first.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type Activity as ActivityData, type Me, type RunRow } from "./api";
-import { clock, relative } from "./format";
+import { clock, relative, took } from "./format";
 
 const POLL_MS = 3000;
 
@@ -45,6 +45,7 @@ function Run({ run, titles }: { run: RunRow; titles: Record<string, string> }) {
   const errs = errorList(s?.errors);
   const filed = Object.entries(s?.filed ?? {}).filter(([, n]) => n > 0);
   const units = s?.units_run ?? s?.units;
+  const duration = took(run.started_at, run.finished_at);
   const trigger = s?.trigger ?? null; // rows from before triggers were recorded have none
   return (
     <li className="run">
@@ -65,6 +66,7 @@ function Run({ run, titles }: { run: RunRow; titles: Record<string, string> }) {
             {s.deferred ? ` · ${s.deferred} deferred` : ""}
             {s.held ? ` · ${s.held} waiting to air` : ""}
             {units !== undefined ? ` · ${units} units` : ""}
+            {duration ? ` · took ${duration}` : ""}
           </p>
           {filed.length > 0 ? (
             <ul className="filed">

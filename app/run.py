@@ -3,7 +3,7 @@
 Only playlistItems.insert writes to YouTube, and a playlist's items are saved as a snapshot (app.snapshots) before
 the run's first insert into it. A video is marked seen once all its filings were attempted; videos cut
 short by the budget, a rate limit or a quota error stay unseen and are picked up by the next run. A dry run reads
-from a throwaway copy of the state and never inserts.
+from a throwaway copy of the state and never inserts; its caller adds the units it spent to the real quota log.
 """
 import json
 import time
@@ -14,7 +14,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from app import snapshots
-from app.detect import Detection, Video, detect_new
+from app.detect import Video, detect_new
 from app.graph import Graph, RunResult, execute, required_channels
 from app.rss import Fetcher, fetch_url
 from app.state import State
@@ -44,6 +44,12 @@ FULL_TTL = timedelta(hours=24)
 HOLD_KEY = "held:"
 HOLD_MAX = timedelta(days=7)
 HELD_STATES = ("upcoming", "live")
+
+
+def clock_from(start: datetime) -> Callable[[], datetime]:
+    """A clock that reads `start` now and moves on with real time, unaffected by changes to the system clock."""
+    began = time.monotonic()
+    return lambda: start + timedelta(seconds=time.monotonic() - began)
 
 
 def quota_day(now: datetime) -> str:
@@ -96,9 +102,10 @@ def resolve_subscriptions(yt: YouTubeAPI, state: State, now: datetime) -> set[st
     return set(ids)
 
 
-def detect_recent(
-    graph: Graph, yt: YouTubeAPI, state: State, now: datetime, fetch: Fetcher, backfill: int
-) -> tuple[Detection, set[str] | None]:
+def channels_to_read(
+    graph: Graph, yt: YouTubeAPI, state: State, now: datetime
+) -> tuple[list[str], set[str] | None, bool]:
+    """(channel ids, the subscriptions if the graph uses them, whether a node needs to know which videos are Shorts)."""
     subs: set[str] | None = None
 
     def resolver() -> set[str]:
@@ -108,7 +115,7 @@ def detect_recent(
 
     channels = sorted(required_channels(graph, resolver))
     need_shorts = any(n.type == "filter.shorts" for n in graph.nodes.values())
-    return detect_new(channels, yt, state, lambda: now, fetch=fetch, backfill=backfill, need_shorts=need_shorts), subs
+    return channels, subs, need_shorts
 
 
 def hold_back(videos: list[Video], state: State, now: datetime) -> tuple[list[Video], list[Video], list[Video]]:
@@ -288,14 +295,16 @@ def run(
     trigger: str | None = None,
     run_id: int | None = None,
     max_filed: int = 0,
+    clock: Callable[[], datetime] | None = None,
 ) -> Report:
     """Execute one run. In a dry run `state` must be a throwaway copy. Quota used is persisted even on failure.
 
     `max_filed` limits how many newly found videos one run files (0: no limit); see _limit.
 
     `run_id` is a runs row the caller already started (jobs.run_now starts it before sign-in); without one a real
-    run starts its own.
+    run starts its own. `clock` tells the time the run ends; the caller passes the one it started with that row.
     """
+    clock = clock or clock_from(now)
     day = quota_day(now)
     report = Report(dry_run=dry_run, budget=budget)
     ctx = _Ctx(yt, state, meter, now, day, report, sleep)
@@ -317,7 +326,7 @@ def run(
         report.orphaned = sum(1 for _v, pid, _c, _a in state.pending_rows() if pid not in _destinations(graph))
         report.units_today = state.quota_used(day)
         if not dry_run:
-            state.finish_run(run_id, now, _summary(report, trigger))
+            state.finish_run(run_id, clock(), _summary(report, trigger))
     return report
 
 
@@ -394,7 +403,8 @@ def _run(ctx: _Ctx, graph: Graph, allow_any: bool, fetch: Fetcher, backfill: int
                 if ctx.stop:
                     return
 
-    detection, subs = detect_recent(graph, yt, state, now, fetch, backfill)
+    channels, subs, need_shorts = channels_to_read(graph, yt, state, now)
+    detection = detect_new(channels, yt, state, lambda: now, fetch=fetch, backfill=backfill, need_shorts=need_shorts)
     report.new_videos = len(detection.videos)
     report.fallback_channels = len(detection.fallback_channels)
     report.ignored_old = len(detection.ignored_old)
@@ -551,12 +561,3 @@ def _render_nodes(report: Report) -> list[str]:
         lines.append(f"  {nid}: {stats}")
         lines += [f"      {t}" for t in titles]
     return lines
-
-
-def preview_node(graph: Graph, node_id: str, yt, state, now, fetch, backfill) -> list[Video]:
-    """Recent unseen videos that pass the node (read-only: `state` must be a throwaway copy)."""
-    detection, subs = detect_recent(graph, yt, state, now, fetch, backfill)
-    videos, _held, _expired = hold_back(detection.videos, state, now)  # as a real run would: they are not filed yet
-    result = execute(graph, videos, now, subscriptions=subs)
-    by_id = {v.video_id: v for v in videos}
-    return [by_id[vid] for vid, trace in result.traces.items() if any(t.node_id == node_id and t.outcome != "drop" for t in trace)]

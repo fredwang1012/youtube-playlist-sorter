@@ -9,6 +9,17 @@ export function duration(seconds: number | null | undefined): string {
   return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
 }
 
+/** How long a run took; "" while it is unfinished and for rows from before the end time was recorded (end = start). */
+export function took(startedAt: string, finishedAt: string | null | undefined): string {
+  if (!finishedAt || finishedAt === startedAt) return "";
+  const ms = Date.parse(finishedAt) - Date.parse(startedAt);
+  if (Number.isNaN(ms) || ms < 0) return "";
+  if (ms < 1000) return "under 1 s";
+  const s = Math.round(ms / 1000);
+  const parts = [s >= 60 && `${Math.floor(s / 60)} min`, s % 60 > 0 && `${s % 60} s`];
+  return parts.filter(Boolean).join(" ");
+}
+
 export function relative(iso: string | null | undefined, now: number = Date.now()): string {
   if (!iso) return "";
   const t = Date.parse(iso);
