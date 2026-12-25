@@ -11,7 +11,7 @@ from typing import Callable, Literal
 import httplib2
 from google.auth.exceptions import TransportError
 
-from app import auth
+from app import auth, llm
 from app import run as runner
 from app.config import Settings
 from app.config import settings as default_settings
@@ -86,6 +86,7 @@ def run_now(
     settings: Settings | None = None,
     backfill: int = 0,
     wait: float = 0,
+    make_classifier: Callable[[], llm.Classifier | None] = llm.real_classifier,
 ) -> RunOutcome:
     """One real run under the lock, waiting up to `wait` seconds for it.
 
@@ -113,10 +114,11 @@ def run_now(
                 run_id = state.start_run(now)
                 try:
                     yt, meter = make_client()
+                    judge = llm.make_judge(cfg, state, runner.quota_day(now), now, make_classifier)
                     report = runner.run(
                         graph, yt, state, meter, now, cfg.daily_quota_budget,
                         allow_any_playlist=cfg.allow_any_playlist, fetch=runner.fetch_url, backfill=backfill,
-                        trigger=trigger, run_id=run_id, max_filed=cfg.max_filed_per_run, clock=clock,
+                        trigger=trigger, run_id=run_id, max_filed=cfg.max_filed_per_run, clock=clock, judge=judge,
                     )
                 except Exception as err:
                     kind, outcome = _failure(err)
@@ -161,6 +163,7 @@ def start_background(
     make_client: Callable[[], tuple[object, QuotaMeter]] = real_client,
     now: datetime | None = None,
     settings: Settings | None = None,
+    make_classifier: Callable[[], llm.Classifier | None] = llm.real_classifier,
 ) -> Literal["started", "already_running"]:
     """Start run_now in a daemon thread unless this process's previous one is still going.
 
@@ -168,7 +171,10 @@ def start_background(
     holds the lock, the thread's run_now returns already_running and last_outcome() records it.
     """
     global _thread
-    kwargs = dict(graph=graph, backfill=backfill, make_client=make_client, now=now, settings=settings)
+    kwargs = dict(
+        graph=graph, backfill=backfill, make_client=make_client, now=now, settings=settings,
+        make_classifier=make_classifier,
+    )
     with _start_guard:
         if _thread is not None and _thread.is_alive():
             return "already_running"

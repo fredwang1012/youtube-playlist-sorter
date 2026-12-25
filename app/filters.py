@@ -143,9 +143,45 @@ class LiveParams(Params):
     pass
 
 
+MAX_LLM_PROMPT = 1000
+
+
 class LlmFilterParams(Params):
-    prompt: str
-    model: str | None = None
+    """The topic filter. It has no predicate here: app.llm asks a model, and the executor calls it (app.graph)."""
+    prompt: str  # the topic, in plain words
+    model: str | None = None  # None: the LLM_MODEL setting
+    min_confidence: float = 0.5  # a yes the model is less sure of than this drops the video
+
+    @field_validator("prompt")
+    @classmethod
+    def _prompt_usable(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("prompt must not be blank")
+        if len(v) > MAX_LLM_PROMPT:
+            raise ValueError(f"prompt is longer than {MAX_LLM_PROMPT} characters")
+        return v
+
+    @field_validator("model")
+    @classmethod
+    def _model_usable(cls, v: str | None) -> str | None:
+        if v is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,99}", v):
+            raise ValueError("model must be a model id such as claude-haiku-5-5")
+        return v
+
+    @field_validator("min_confidence", mode="before")
+    @classmethod
+    def _number(cls, v):
+        # strict mode rejects int for float; accept plain numbers but not bools
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError("min_confidence must be a number")
+        return float(v)
+
+    @field_validator("min_confidence")
+    @classmethod
+    def _fraction(cls, v: float) -> float:
+        if not 0 <= v <= 1:
+            raise ValueError("min_confidence must be between 0 and 1")
+        return v
 
 
 class LlmRouterParams(Params):
@@ -250,7 +286,7 @@ def _live(p: LiveParams) -> Predicate:
 @dataclass(frozen=True)
 class FilterSpec:
     params: type[Params]
-    build: Callable[[Params], Predicate] | None  # None marks a reserved type
+    build: Callable[[Params], Predicate] | None  # None: no local predicate (filter.llm asks a model, see app.llm)
 
 
 FILTERS: dict[str, FilterSpec] = {

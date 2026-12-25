@@ -2,8 +2,9 @@
 
 Only playlistItems.insert writes to YouTube, and a playlist's items are saved as a snapshot (app.snapshots) before
 the run's first insert into it. A video is marked seen once all its filings were attempted; videos cut
-short by the budget, a rate limit or a quota error stay unseen and are picked up by the next run. A dry run reads
-from a throwaway copy of the state and never inserts; its caller adds the units it spent to the real quota log.
+short by the budget, a rate limit or a quota error stay unseen and are picked up by the next run. So does a video
+the topic filter (app.llm) has no answer for: it is neither filed nor dropped until the model has answered. A dry run
+reads from a throwaway copy of the state and never inserts; its caller adds the units it spent to the real quota log.
 """
 import json
 import time
@@ -13,7 +14,7 @@ from datetime import datetime, timedelta
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from app import snapshots
+from app import llm, snapshots
 from app.detect import Video, detect_new
 from app.graph import Graph, RunResult, execute, required_channels
 from app.rss import Fetcher, fetch_url
@@ -44,6 +45,10 @@ FULL_TTL = timedelta(hours=24)
 HOLD_KEY = "held:"
 HOLD_MAX = timedelta(days=7)
 HELD_STATES = ("upcoming", "live")
+# A video the topic filter has no answer for waits the same way. The kv timestamp says since when; after LLM_WAIT_MAX
+# it is given up (marked seen, never filed) and the run says so.
+LLM_WAIT_KEY = "llm_wait:"
+LLM_WAIT_MAX = timedelta(days=3)
 
 
 def clock_from(start: datetime) -> Callable[[], datetime]:
@@ -64,6 +69,10 @@ class Report:
     already: int = 0  # filings skipped because they were already recorded or already on YouTube
     deferred: int = 0  # filings not attempted (budget, rate limit, quota); their videos stay unseen
     held: int = 0  # premieres and live streams not yet aired; they stay unseen and are checked again next run
+    waiting: int = 0  # videos the topic filter has no answer for yet; they stay unseen and are asked about next run
+    llm_calls: int = 0  # model calls this run made
+    llm_calls_today: int = 0
+    llm_cap: int = 0
     ignored_old: int = 0  # unseen uploads from before their channel's first run; marked seen, never filed
     flood_skipped: int = 0  # videos over the per-run limit; marked seen, never filed
     dropped_by_node: dict[str, int] = field(default_factory=dict)
@@ -151,9 +160,12 @@ class _Defer(Exception):
 class _Ctx:
     """Per-run working state. Quota units are saved to state as they are spent, so a hard kill loses none."""
 
-    def __init__(self, yt, state: State, meter: QuotaMeter, now: datetime, day: str, report: Report, sleep) -> None:
+    def __init__(
+        self, yt, state: State, meter: QuotaMeter, now: datetime, day: str, report: Report, sleep,
+        judge: llm.Judge | None = None,
+    ) -> None:
         self.yt, self.state, self.meter, self.now, self.day = yt, state, meter, now, day
-        self.report, self.sleep = report, sleep
+        self.report, self.sleep, self.judge = report, sleep, judge
         self.flushed = 0
         self.stop = False  # quota error: nothing more can be sent this run
         self.snapshotted: set[str] = set()  # playlists saved this run, before their first insert
@@ -296,8 +308,11 @@ def run(
     run_id: int | None = None,
     max_filed: int = 0,
     clock: Callable[[], datetime] | None = None,
+    judge: llm.Judge | None = None,
 ) -> Report:
     """Execute one run. In a dry run `state` must be a throwaway copy. Quota used is persisted even on failure.
+
+    `judge` answers the graph's filter.llm nodes (app.llm.make_judge); a graph that has one cannot run without it.
 
     `max_filed` limits how many newly found videos one run files (0: no limit); see _limit.
 
@@ -307,7 +322,7 @@ def run(
     clock = clock or clock_from(now)
     day = quota_day(now)
     report = Report(dry_run=dry_run, budget=budget)
-    ctx = _Ctx(yt, state, meter, now, day, report, sleep)
+    ctx = _Ctx(yt, state, meter, now, day, report, sleep, judge)
     if not dry_run and run_id is None:
         run_id = state.start_run(now)
     try:
@@ -319,6 +334,8 @@ def run(
         report.errors.append("YouTube rate limit hit while reading; try again later.")
     finally:
         report.units_run = meter.total
+        if judge is not None:
+            report.llm_calls, report.llm_calls_today, report.llm_cap = judge.calls, judge.calls_today(), judge.daily_cap
         if not dry_run:
             ctx.flush()
             dests = set(_destinations(graph))
@@ -336,6 +353,10 @@ def _summary(r: Report, trigger: str | None) -> dict:
         "deferred": r.deferred, "held": r.held, "errors": [*r.config_errors, *r.errors], "gave_up": list(r.gave_up),
         "units_run": r.units_run, "units_today": r.units_today, "budget": r.budget,
     }
+    if r.waiting:
+        summary["waiting"] = r.waiting
+    if r.llm_calls:
+        summary["llm_calls"] = r.llm_calls
     if r.ignored_old:
         summary["ignored_old"] = r.ignored_old
     if r.flood_skipped:
@@ -415,8 +436,9 @@ def _run(ctx: _Ctx, graph: Graph, allow_any: bool, fetch: Fetcher, backfill: int
     for v in expired:
         report.errors.append(f"{v.title!r} ({v.video_id}) had not aired after {HOLD_MAX.days} days; gave up on it")
 
-    result = execute(graph, videos, now, subscriptions=subs)
+    result = execute(graph, videos, now, subscriptions=subs, judge=ctx.judge)
     by_id = {v.video_id: v for v in videos}
+    _wait_for_model(videos, result, state, now, report)
     for nid, counts in result.node_counts.items():
         if counts.get("drop"):
             report.dropped_by_node[nid] = counts["drop"]
@@ -431,6 +453,8 @@ def _run(ctx: _Ctx, graph: Graph, allow_any: bool, fetch: Fetcher, backfill: int
 
     settled: set[tuple[str, str]] = set()
     for v in videos:
+        if v.video_id in result.waiting:  # no answer from the topic filter: left unseen, asked again next run
+            continue
         pids = filings.get(v.video_id)
         if not pids:  # nothing to file: fully handled
             state.mark_seen(v.video_id, v.channel_id, now)
@@ -439,6 +463,37 @@ def _run(ctx: _Ctx, graph: Graph, allow_any: bool, fetch: Fetcher, backfill: int
         settled.update((v.video_id, pid) for pid in pids)
         _settle(state, report, v, now, pids, results)
     _settle_pending(state, report, now, handled, settled)
+
+
+def _wait_for_model(videos: list[Video], result: RunResult, state: State, now: datetime, report: Report) -> None:
+    """Note since when each video waits for the topic filter, and give up on one that has waited LLM_WAIT_MAX.
+
+    A given-up video is marked seen and taken off `result.waiting`; it has no filings, so it is filed nowhere.
+    """
+    reasons: Counter = Counter()
+    for v in videos:
+        key = LLM_WAIT_KEY + v.video_id
+        entry = state.kv_get(key)
+        why = result.waiting.get(v.video_id)
+        if why is None:
+            if entry:
+                state.kv_delete(key)
+        elif entry is None:
+            state.kv_set(key, "1", now)
+            reasons[why] += 1
+        elif now - entry[1] > LLM_WAIT_MAX:
+            state.kv_delete(key)
+            state.mark_seen(v.video_id, v.channel_id, now)
+            del result.waiting[v.video_id]
+            report.errors.append(
+                f"{v.title!r} ({v.video_id}) got no answer from the topic filter in {LLM_WAIT_MAX.days} days "
+                f"({why}); gave up on it. Add it by hand if it was wanted."
+            )
+        else:
+            reasons[why] += 1
+    report.waiting = len(result.waiting)
+    for why, n in reasons.items():
+        report.errors.append(f"topic filter: {why}; {n} video(s) wait for the next run")
 
 
 def _settle(state: State, report: Report, v: Video, now, pids: list[str], results: list[tuple[str, str]]) -> None:
@@ -504,6 +559,8 @@ def render(report: Report, graph: Graph | None = None) -> str:
         lines.append(f"  ({report.fallback_channels} channel(s) read via the uploads playlist because RSS failed)")
     if report.held:
         lines.append(f"Held until they air: {report.held} (premieres and live streams; checked again next run)")
+    if report.waiting:
+        lines.append(f"Waiting for the topic filter: {report.waiting} (not filed or dropped; asked again next run)")
     if report.ignored_old:
         lines.append(f"Ignored {report.ignored_old} upload(s) from before a channel's first run (never filed)")
     if report.dry_run and report.result:
@@ -543,6 +600,11 @@ def render(report: Report, graph: Graph | None = None) -> str:
         )
     else:
         lines.append(f"Quota: {report.units_run} units this run, {report.units_today} used today / budget {report.budget}")
+    if report.llm_calls or report.llm_calls_today:
+        lines.append(
+            f"Topic filter: {report.llm_calls} model call(s) this run, {report.llm_calls_today} today / "
+            f"limit {report.llm_cap}"
+        )
     return "\n".join(lines)
 
 

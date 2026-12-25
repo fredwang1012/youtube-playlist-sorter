@@ -1,4 +1,4 @@
-"""SQLite state: which videos were seen, which were filed where, quota per day, and run history."""
+"""SQLite state: which videos were seen, which were filed where, quota per day, run history and topic-filter answers."""
 import json
 import sqlite3
 from datetime import datetime
@@ -26,6 +26,13 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT, playlist_id TEXT NOT NULL, taken_at TEXT NOT NULL, reason TEXT NOT NULL,
     count INTEGER NOT NULL, items TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS llm_verdicts (
+    video_id TEXT NOT NULL, key TEXT NOT NULL, matched INTEGER NOT NULL, confidence REAL NOT NULL,
+    reason TEXT NOT NULL, model TEXT NOT NULL, at TEXT NOT NULL,
+    PRIMARY KEY (video_id, key));
+CREATE TABLE IF NOT EXISTS llm_usage (
+    day TEXT PRIMARY KEY, calls INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0);
 """
 
 
@@ -137,6 +144,42 @@ class State:
             for r in rows
         ]
 
+    # topic filter (app.llm): one saved answer per video and question, and the model calls made per day
+
+    def llm_verdict(self, video_id: str, key: str) -> tuple[bool, float, str] | None:
+        """The saved (matched, confidence, reason) for this video and question key, or None if never answered."""
+        row = self._db.execute(
+            "SELECT matched, confidence, reason FROM llm_verdicts WHERE video_id = ? AND key = ?", (video_id, key)
+        ).fetchone()
+        return (bool(row[0]), row[1], row[2]) if row else None
+
+    def save_llm_verdict(
+        self, video_id: str, key: str, matched: bool, confidence: float, reason: str, model: str, now: datetime
+    ) -> None:
+        with self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO llm_verdicts (video_id, key, matched, confidence, reason, model, at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (video_id, key, int(matched), confidence, reason, model, now.isoformat()),
+            )
+
+    def add_llm_usage(self, day: str, calls: int = 0, input_tokens: int = 0, output_tokens: int = 0) -> None:
+        with self._db:
+            self._db.execute(
+                "INSERT INTO llm_usage (day, calls, input_tokens, output_tokens) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(day) DO UPDATE SET calls = calls + excluded.calls, "
+                "input_tokens = input_tokens + excluded.input_tokens, "
+                "output_tokens = output_tokens + excluded.output_tokens",
+                (day, calls, input_tokens, output_tokens),
+            )
+
+    def llm_usage(self, day: str) -> tuple[int, int, int]:
+        """(model calls, input tokens, output tokens) on that day."""
+        row = self._db.execute(
+            "SELECT calls, input_tokens, output_tokens FROM llm_usage WHERE day = ?", (day,)
+        ).fetchone()
+        return (row[0], row[1], row[2]) if row else (0, 0, 0)
+
     # snapshots: a playlist's items as JSON, written by app.snapshots
 
     def add_snapshot(self, playlist_id: str, now: datetime, reason: str, count: int, items: str) -> int:
@@ -190,6 +233,13 @@ class State:
     def kv_delete(self, key: str) -> None:
         with self._db:
             self._db.execute("DELETE FROM kv WHERE key = ?", (key,))
+
+    def kv_delete_older(self, prefix: str, before: datetime) -> None:
+        """Delete the entries whose key starts with `prefix` and that were last set before `before`."""
+        with self._db:
+            self._db.execute(
+                "DELETE FROM kv WHERE substr(key, 1, ?) = ? AND at < ?", (len(prefix), prefix, before.isoformat())
+            )
 
     def failures(self, video_id: str) -> int:
         row = self._db.execute("SELECT failures FROM attempts WHERE video_id = ?", (video_id,)).fetchone()

@@ -105,7 +105,7 @@ export function fromFlow(nodes: RuleNode[], edges: Edge[], settings: GraphDoc["s
 
 // --- node catalogue ---
 
-export type FieldKind = "text" | "lines" | "fields" | "bool" | "int" | "number" | "select" | "playlist";
+export type FieldKind = "text" | "longtext" | "lines" | "fields" | "bool" | "int" | "number" | "select" | "playlist";
 
 export interface FieldSpec {
   key: string;
@@ -172,7 +172,20 @@ export const NODE_SPECS: NodeSpec[] = [
     fields: [{ key: "max_days", label: "Newer than (days)", kind: "number" }],
   },
   { type: "filter.live", label: "Not live", group: "filter", defaults: {}, fields: [] },
-  { type: "filter.llm", label: "LLM filter (coming later)", group: "filter", defaults: {}, fields: [], reserved: true },
+  {
+    type: "filter.llm", label: "Topic filter (AI)", group: "filter", defaults: { prompt: "" },
+    fields: [
+      {
+        key: "prompt", label: "Keep videos about", kind: "longtext",
+        help: "A small Claude model reads the title, the start of the description and the tags, once per video.",
+      },
+      {
+        key: "min_confidence", label: "How sure it must be (0 to 1)", kind: "number", optional: true, default: 0.5,
+        help: "Empty means 0.5. A yes the model is less sure of drops the video.",
+      },
+      { key: "model", label: "Model", kind: "text", optional: true, help: "Empty means the server's default model." },
+    ],
+  },
   { type: "router.llm", label: "LLM router (coming later)", group: "filter", defaults: {}, fields: [], reserved: true },
   {
     type: "destination.playlist", label: "Playlist", group: "destination", defaults: { playlist_id: "" },

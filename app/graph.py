@@ -4,23 +4,25 @@ Executor semantics: a video enters at every source node whose channels include i
 channel, then follows edges depth-first in sorted target order. A filter passes or drops
 the video; a destination files it. With multi_match "all" every destination reached is
 collected (deduplicated); with "first" the walk stops at the first destination reached.
-The executor performs no YouTube calls.
+The executor performs no YouTube calls. A filter.llm node (the topic filter) is decided by the judge the
+caller passes (app.llm); when the judge has no answer the video waits: its walk stops and nothing is filed.
 """
 import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterable, Literal
+from typing import Any, Callable, Collection, Iterable, Literal, Protocol
 
 import yaml
 from pydantic import ValidationError
 
 from app.detect import Video
-from app.filters import FILTERS, LlmRouterParams, Params, Predicate
+from app.filters import FILTERS, LlmFilterParams, LlmRouterParams, Params, Predicate
 
 SUPPORTED_VERSION = 1
-RESERVED_TYPES = {"filter.llm", "router.llm"}
+RESERVED_TYPES = {"router.llm"}
+LLM_FILTER = "filter.llm"
 _PLAYLIST_PL = re.compile(r"PL[A-Za-z0-9_-]+")
 _PLAYLIST_ANY = re.compile(r"[A-Za-z0-9_-]{10,}")
 _CHANNEL = re.compile(r"UC[A-Za-z0-9_-]{22}")
@@ -35,7 +37,13 @@ class GraphError(ValueError):
 
 
 class NotImplementedInThisVersion(Exception):
-    """A graph uses a reserved node type (LLM filter/router) that does nothing yet."""
+    """A graph uses a reserved node type (the LLM router) that does nothing yet."""
+
+
+class Judge(Protocol):
+    """Decides a filter.llm node for one video (app.llm.Judge)."""
+
+    def decide(self, params: LlmFilterParams, video: Video) -> tuple[Literal["pass", "drop", "wait"], str]: ...
 
 
 class SourceChannelParams(Params):
@@ -268,6 +276,10 @@ def _has_subscriptions(graph: Graph) -> bool:
     return any(isinstance(n.params, SourceSubscriptionsParams) for n in graph.nodes.values())
 
 
+def has_llm_filter(graph: Graph) -> bool:
+    return any(n.type == LLM_FILTER for n in graph.nodes.values())
+
+
 def required_channels(
     graph: Graph, subscriptions_resolver: Callable[[], Iterable[str]] | None = None
 ) -> set[str]:
@@ -288,7 +300,7 @@ def required_channels(
 @dataclass(frozen=True)
 class TraceEntry:
     node_id: str
-    outcome: Literal["pass", "drop", "file"]
+    outcome: Literal["pass", "drop", "file", "wait"]
     reason: str
 
 
@@ -297,6 +309,9 @@ class RunResult:
     filings: list[tuple[str, str]] = field(default_factory=list)  # (video_id, playlist_id), deduplicated
     traces: dict[str, list[TraceEntry]] = field(default_factory=dict)
     node_counts: dict[str, Counter] = field(default_factory=dict)  # node id -> Counter of outcomes
+    # video id -> why the topic filter has no answer yet. These videos have no filings: the caller leaves them
+    # unseen so the next run asks again.
+    waiting: dict[str, str] = field(default_factory=dict)
 
 
 def _source_accepts(node: Node, channel_id: str, subscriptions: Collection[str] | None) -> bool:
@@ -315,14 +330,18 @@ def execute(
     videos: Iterable[Video],
     now: datetime,
     subscriptions: Collection[str] | None = None,
+    judge: Judge | None = None,
 ) -> RunResult:
     """Run videos through the graph.
 
     `subscriptions` is the resolved subscription channel set; it is required (ValueError if None)
     when the graph has a source.subscriptions node, so a forgotten set never files everything.
-    Reserved nodes (filter.llm, router.llm) fail fast: NotImplementedInThisVersion is raised before
-    any video is processed, even if the node is unreachable, because silently skipping an LLM
-    filter would misfile videos. A repeated video_id in `videos` is processed once.
+    `judge` is required the same way when the graph has a filter.llm node. When it has no answer for a
+    video ("wait"), that video's walk stops, it gets no filings at all, also not through other branches,
+    and it is listed in `waiting`. So a video is never filed in one place while its topic is unknown.
+    The reserved router.llm fails fast: NotImplementedInThisVersion is raised before any video is
+    processed, even if the node is unreachable, because silently skipping it would misfile videos.
+    A repeated video_id in `videos` is processed once.
     """
     for nid in sorted(graph.nodes):
         n = graph.nodes[nid]
@@ -330,8 +349,11 @@ def execute(
             raise NotImplementedInThisVersion(f"node {n.id!r} ({n.type}) is not implemented in this version")
     if subscriptions is None and _has_subscriptions(graph):
         raise ValueError("graph has a source.subscriptions node: pass the resolved subscriptions set")
+    if judge is None and has_llm_filter(graph):
+        raise ValueError("graph has a filter.llm node: pass a judge")
     predicates: dict[str, Predicate] = {
-        n.id: FILTERS[n.type].build(n.params) for n in graph.nodes.values() if n.type in FILTERS
+        n.id: FILTERS[n.type].build(n.params)
+        for n in graph.nodes.values() if n.type in FILTERS and FILTERS[n.type].build is not None
     }
     sources = sorted(n.id for n in graph.nodes.values() if n.type in SOURCES)
     result = RunResult(node_counts={nid: Counter() for nid in graph.nodes})
@@ -343,13 +365,14 @@ def execute(
         trace: list[TraceEntry] = []
         files: list[str] = []
         done: set[str] = set()
+        waiting_at: str | None = None
 
         def record(nid: str, outcome: str, reason: str) -> None:
             trace.append(TraceEntry(nid, outcome, reason))
             result.node_counts[nid][outcome] += 1
 
         for sid in sources:
-            if first and files:
+            if waiting_at or (first and files):
                 break
             if not _source_accepts(graph.nodes[sid], video.channel_id, subscriptions):
                 continue
@@ -366,13 +389,39 @@ def execute(
                     files.append(node.params.playlist_id)
                     record(nid, "file", f"filed to {node.params.playlist_id}")
                     continue
-                if nid in predicates:
+                if node.type == LLM_FILTER:
+                    outcome, reason = judge.decide(node.params, video)
+                    record(nid, outcome, reason)
+                    if outcome == "wait":
+                        waiting_at = nid
+                        result.waiting[video.video_id] = reason
+                        break
+                    if outcome == "drop":
+                        continue
+                elif nid in predicates:
                     ok, reason = predicates[nid](video, now)
                     record(nid, "pass" if ok else "drop", reason)
                     if not ok:
                         continue
                 stack.extend(reversed(graph.edges[nid]))
+        if waiting_at:
+            trace = _unfile(trace, waiting_at, result.node_counts)
+            files = []
         result.traces[video.video_id] = trace
         for pid in dict.fromkeys(files):
             result.filings.append((video.video_id, pid))
     return result
+
+
+def _unfile(trace: list[TraceEntry], waiting_at: str, counts: dict[str, Counter]) -> list[TraceEntry]:
+    """A waiting video is filed nowhere this run: turn the playlists it had already reached into waits too."""
+    out = []
+    for t in trace:
+        if t.outcome == "file":
+            counts[t.node_id]["file"] -= 1
+            counts[t.node_id]["wait"] += 1
+            if not counts[t.node_id]["file"]:
+                del counts[t.node_id]["file"]  # a zero left behind would print as "file 0"
+            t = TraceEntry(t.node_id, "wait", f"matches, but waits for the topic filter at {waiting_at!r}")
+        out.append(t)
+    return out

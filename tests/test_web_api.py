@@ -6,11 +6,12 @@ import threading
 import pytest
 import yaml
 
-from app import auth, cli, jobs, queue, secretstore
+from app import auth, cli, jobs, llm, queue, secretstore
 from app.config import settings
 from app.graph import load_graph
 from app.state import State
 from tests.test_detect import CH, KNOWN_SINCE
+from tests.test_llm import API_KEY, NO, YES, FakeClassifier
 from tests.test_queue import PLA, PLB, pl_item
 from tests.test_run import DAY, NOW, PL1, OTHER, fetcher
 from tests.test_web_auth import API_ROUTES, LOGIN_SECRET, WRITE, call, make_env
@@ -162,9 +163,14 @@ def test_activity_shape(api):
     s.add_quota(DAY, 123)
     s.close()
     act = api.client.get("/api/activity").json()
-    assert set(act) == {"running", "runs", "quota", "last_manual"}
+    s = db()
+    s.add_llm_usage(DAY, calls=3, input_tokens=900, output_tokens=120)
+    s.close()
+    act = api.client.get("/api/activity").json()
+    assert set(act) == {"running", "runs", "quota", "llm", "last_manual"}
     assert act["running"] is False and act["last_manual"] is None
     assert act["quota"] == {"used_today": 123, "budget": settings.daily_quota_budget, "tick_ceiling": 9500}
+    assert act["llm"] == {"calls_today": 3, "cap": 200, "input_tokens": 900, "output_tokens": 120}
     (row,) = act["runs"]
     assert row["summary"] == {"trigger": "timer", "errors": 2, "units": 40} and row["finished_at"]
 
@@ -273,8 +279,8 @@ def test_preview_shows_seen_videos_and_the_reason_at_each_node(api, saved_graph,
     doc["edges"] = [e for e in doc["edges"] if e != {"from": "s", "to": "d0"}]
     before = api.yt.meter.total
     body = preview(api, doc).json()
-    assert set(body) == {"per_channel", "channels", "units", "videos", "held", "notes"}
-    assert body["channels"] == 1 and body["held"] == [] and body["notes"] == []
+    assert set(body) == {"per_channel", "channels", "units", "model_calls", "videos", "held", "notes"}
+    assert body["channels"] == 1 and body["held"] == [] and body["notes"] == [] and body["model_calls"] == 0
     assert body["units"] == api.yt.meter.total - before > 0
     by_id = {v["id"]: v for v in body["videos"]}
     assert {k: v for k, v in by_id["v2"].items() if k != "trace"} == {
@@ -300,10 +306,83 @@ def test_preview_applies_the_per_run_limit(api, saved_graph, monkeypatch):
 
 
 def test_preview_reserved_node_is_422(api):
-    doc = graph_doc(extra_nodes=[{"id": "llm", "type": "filter.llm", "params": {"prompt": "x"}}],
+    doc = graph_doc(extra_nodes=[{"id": "llm", "type": "router.llm", "params": {"prompt": "x"}}],
                     extra_edges=[{"from": "s", "to": "llm"}, {"from": "llm", "to": "d0"}])
     r = api.client.post("/api/graph/preview", json={"graph": doc}, headers=WRITE)
     assert r.status_code == 422 and "not implemented" in r.json()["errors"][0]
+
+
+# --- the topic filter (filter.llm) ---
+
+def topic_doc(**params):
+    """s -> topic -> d0, with no direct edge from s to d0."""
+    doc = graph_doc(extra_nodes=[{"id": "topic", "type": "filter.llm", "params": {"prompt": "ML research", **params}}],
+                    extra_edges=[{"from": "s", "to": "topic"}, {"from": "topic", "to": "d0"}])
+    doc["edges"] = [e for e in doc["edges"] if e != {"from": "s", "to": "d0"}]
+    return doc
+
+
+def test_preview_with_a_topic_filter_shows_the_models_reason_and_saves_the_answer(api, monkeypatch):
+    model = FakeClassifier(YES, NO)
+    monkeypatch.setattr(api.deps, "make_classifier", lambda: model)
+    monkeypatch.setattr(api.deps, "fetch", fetcher(["v1", "v2"]))
+    body = preview(api, topic_doc()).json()
+    assert body["model_calls"] == 2 and body["notes"] == []
+    traces = {v["id"]: [(t["node"], t["outcome"]) for t in v["trace"]] for v in body["videos"]}
+    assert sorted(traces.values()) == [[("s", "pass"), ("topic", "drop")], [("s", "pass"), ("topic", "pass"), ("d0", "file")]]
+    reasons = [t["reason"] for v in body["videos"] for t in v["trace"] if t["node"] == "topic"]
+    assert sorted(reasons) == ["model says no (80% sure): It is a product launch.",
+                               "model says yes (90% sure): It explains a research paper."]
+    # saved in the real state: a second preview and the next run ask nothing
+    assert preview(api, topic_doc()).json()["model_calls"] == 0 and len(model.asked) == 2
+    assert api.client.get("/api/activity").json()["llm"]["calls_today"] == 2
+    assert api.yt.inserts == []
+
+
+def test_preview_without_a_key_shows_videos_waiting(api):
+    body = preview(api, topic_doc()).json()
+    assert body["model_calls"] == 0
+    assert body["videos"][0]["trace"][-1] == {"node": "topic", "outcome": "wait", "reason": llm.NO_KEY}
+    assert body["notes"] == [f"topic filter: {llm.NO_KEY}; 1 video(s) got no answer"]
+
+
+def test_preview_asks_the_model_about_a_limited_number_of_videos(api, monkeypatch):
+    model = FakeClassifier(default=YES)
+    monkeypatch.setattr(api.deps, "make_classifier", lambda: model)
+    monkeypatch.setattr(api.deps, "fetch", fetcher(["v1", "v2", "v3"]))
+    monkeypatch.setattr(settings, "llm_preview_call_cap", 2)
+    body = preview(api, topic_doc()).json()
+    assert body["model_calls"] == 2 and len(model.asked) == 2
+    [note] = body["notes"]
+    assert "at most 2 videos" in note and "1 video(s) got no answer" in note
+
+
+def test_saving_a_topic_filter_without_a_key_warns(api, monkeypatch):
+    r = api.client.put("/api/graph", json={"graph": topic_doc()}, headers=WRITE)
+    assert r.status_code == 200
+    [warning] = r.json()["warnings"]
+    assert "topic filter" in warning and "no Anthropic API key" in warning and "not filed and not dropped" in warning
+    assert load_graph(settings.graph_path).nodes["topic"].params.prompt == "ML research"
+    secretstore.set(llm.SECRET_NAME, API_KEY)
+    r = api.client.put("/api/graph", json={"graph": topic_doc(min_confidence=0.7)}, headers=WRITE)
+    assert r.json() == {"ok": True, "warnings": []} and API_KEY not in r.text
+    r = api.client.put("/api/graph", json={"graph": topic_doc(prompt=" ")}, headers=WRITE)
+    assert r.status_code == 422 and "must not be blank" in r.json()["errors"][0]
+
+
+def test_check_now_uses_the_topic_filter(api, monkeypatch):
+    settings.graph_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.graph_path.write_text(yaml.safe_dump(topic_doc()), encoding="utf-8")
+    s = db()
+    s.mark_channel_known(CH, KNOWN_SINCE)
+    s.close()
+    model = FakeClassifier(YES)
+    monkeypatch.setattr(api.deps, "make_classifier", lambda: model)
+    assert api.client.post("/api/run", json={}, headers=WRITE).status_code == 202
+    jobs._thread.join(5)
+    assert api.yt.inserts == [(PL1, "v1")] and len(model.asked) == 1
+    [row] = api.client.get("/api/activity").json()["runs"]
+    assert row["summary"]["llm_calls"] == 1 and row["summary"]["errors"] == []
 
 
 # --- static UI ---
@@ -380,7 +459,8 @@ def test_youtube_auth_expired_is_503(api):
 
 
 def test_no_secret_in_any_response(web_settings, tmp_path, caplog):
-    markers = {"refresh-token": "REFRESH-TOKEN-MARKER-91c2", "session-key": "SESSION-KEY-MARKER-55d0e6a1b2c3d4e5"}
+    markers = {"refresh-token": "REFRESH-TOKEN-MARKER-91c2", "session-key": "SESSION-KEY-MARKER-55d0e6a1b2c3d4e5",
+               llm.SECRET_NAME: API_KEY}
     for name, value in markers.items():
         secretstore.set(name, value)
     secrets = [LOGIN_SECRET, *markers.values()]
@@ -399,7 +479,7 @@ def test_no_secret_in_any_response(web_settings, tmp_path, caplog):
             "/api/queue/tick": {"item_id": "item1", "video_id": "v1", "playlist_id": PLB},
             "/api/settings/queue": {"playlist_id": PLB, "confirm_title": "wrong"},
             "/api/graph": {"graph": graph_doc(OTHER)},
-            "/api/graph/preview": {"graph": graph_doc()},
+            "/api/graph/preview": {"graph": topic_doc()},
         }
         for method, path in API_ROUTES:
             if path != "/api/run":

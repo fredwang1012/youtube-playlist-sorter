@@ -335,6 +335,17 @@ then says sign-out doesn't apply. Requests from tagged devices carry no identity
   -E DATA_DIR=/var/lib/ytps -E CLIENT_SECRET_PATH=/etc/ytps/client_secret.json /opt/ytps-venv/bin/python -m app.cli
   restore --snapshot ID` (add `--apply` once the plan looks right). Stop the timer first if runs are the problem:
   `sudo systemctl stop ytps-run.timer`.
+- **Topic filter (optional, paid):** a rule with a Topic filter (AI) node asks a Claude model about each new video
+  (README, "Topic filter"). It needs an Anthropic API key on the VM (`ssh -t HOST`, so the prompt can hide your
+  typing): `sudo bash /opt/ytps/deploy/setup.sh llm-key`, then `sudo systemctl restart ytps`. The key is encrypted
+  like the other secrets as `/etc/ytps/creds/anthropic-api-key.cred`, and two drop-ins
+  (`/etc/systemd/system/ytps.service.d/llm-key.conf` and the same for `ytps-run.service`) let the web service and
+  the timer's run load it. The unit files themselves never name it, because a unit that names a credential whose
+  file is missing does not start, and this one is optional. For the same reason never delete the `.cred` file by
+  hand: `sudo bash /opt/ytps/deploy/setup.sh llm-key-remove` removes the drop-ins first. Without a key, videos that
+  reach a topic filter wait (not filed, not dropped) and the run's report says so. Limits go in `/etc/ytps/env`:
+  `LLM_DAILY_CALL_CAP` (default 200 calls a day) and `LLM_MODEL`. The service's sandbox allows outbound HTTPS, which
+  is all the call needs; it goes to `api.anthropic.com`.
 - **Alerts when a scheduled run fails:** a failed run is listed in red in the Activity tab. To also get a message,
   pick one destination (storing one replaces the other):
   - **Email (Gmail):** make a Google app password at <https://myaccount.google.com/apppasswords> (the account needs

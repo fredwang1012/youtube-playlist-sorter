@@ -1,5 +1,6 @@
-"""Command line entry: python -m app.cli <auth|whoami|playlists|channels|run|preview|serve|snapshots|restore>."""
+"""Command line entry: python -m app.cli <auth|whoami|playlists|channels|run|preview|serve|snapshots|restore|llm-key>."""
 import argparse
+import getpass
 import sys
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ from typing import Iterator
 import httplib2
 from google.auth.exceptions import TransportError
 
-from app import auth, jobs, preview, snapshots
+from app import auth, jobs, llm, preview, secretstore, snapshots
 from app import run as runner
 from app.config import settings
 from app.graph import GraphError, NotImplementedInThisVersion, load_graph
@@ -23,6 +24,10 @@ TIMER_LOCK_WAIT = 120.0  # seconds a real run waits for the run lock before exit
 
 def _client() -> tuple[RealYouTube, QuotaMeter]:
     return jobs.real_client()
+
+
+def _classifier() -> llm.Classifier | None:
+    return llm.real_classifier()
 
 
 @contextmanager
@@ -92,7 +97,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         return _dry_run(graph, args)
     # the timer runs this command; "Check now" in the UI goes through the same jobs.run_now.
     # A scheduled run waits out a brief overlap instead of being dropped until the next tick.
-    outcome = jobs.run_now("timer", graph=graph, make_client=_client, backfill=args.backfill, wait=TIMER_LOCK_WAIT)
+    outcome = jobs.run_now(
+        "timer", graph=graph, make_client=_client, backfill=args.backfill, wait=TIMER_LOCK_WAIT,
+        make_classifier=_classifier,
+    )
     if outcome.status == "already_running":
         print("Another run is in progress; exiting.", file=sys.stderr)
         return 3
@@ -109,11 +117,12 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def _dry_run(graph, args: argparse.Namespace) -> int:
     now = datetime.now(timezone.utc)
-    with _charged_client(now) as (yt, meter), closing(State.throwaway_copy()) as state:
+    # the topic filter's answers and call count go to the real state, so the real run does not pay for them again
+    with _charged_client(now) as (yt, meter), closing(State.throwaway_copy()) as state, closing(State()) as real:
         report = runner.run(
             graph, yt, state, meter, now, settings.daily_quota_budget,
             allow_any_playlist=settings.allow_any_playlist, dry_run=True, backfill=args.backfill, fetch=runner.fetch_url,
-            max_filed=settings.max_filed_per_run,
+            max_filed=settings.max_filed_per_run, judge=llm.make_judge(settings, real, runner.quota_day(now), now, _classifier),
         )
     print(runner.render(report))
     return 1 if report.config_errors else 0
@@ -127,12 +136,34 @@ def cmd_preview(args: argparse.Namespace) -> int:
         print(f"Error: node {args.node!r} is not in the graph", file=sys.stderr)
         return 1
     now = datetime.now(timezone.utc)
-    with _charged_client(now) as (yt, meter), closing(State.throwaway_copy()) as state:
+    with _charged_client(now) as (yt, meter), closing(State.throwaway_copy()) as state, closing(State()) as real:
+        judge = llm.make_judge(
+            settings, real, runner.quota_day(now), now, _classifier, settings.llm_preview_call_cap
+        )
         result = preview.preview(
-            graph, yt, state, now, runner.fetch_url, args.backfill, max_filed=settings.max_filed_per_run
+            graph, yt, state, now, runner.fetch_url, args.backfill, max_filed=settings.max_filed_per_run, judge=judge
         )
     print(preview.render_node(result, args.node))
     print(f"Read-only. This preview used {meter.total} quota units (RSS is free), counted in today's total.")
+    if judge.calls:
+        print(f"It asked the model about {judge.calls} video(s); the answers are saved for the next run.")
+    return 0
+
+
+def cmd_llm_key(_: argparse.Namespace) -> int:
+    """Save the Anthropic API key the topic filter uses, in the system keychain. Read hidden, or from a pipe."""
+    value = getpass.getpass("Paste the Anthropic API key (input hidden), then press Enter: ") if sys.stdin.isatty() \
+        else sys.stdin.readline()
+    value = value.strip()
+    if not value:
+        print("Error: empty input; nothing saved.", file=sys.stderr)
+        return 1
+    try:
+        secretstore.set(llm.SECRET_NAME, value)
+    except secretstore.SecretStoreError as err:  # on the server the key is added with deploy/setup.sh llm-key
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
+    print("Saved the Anthropic API key in the system keychain. The topic filter can use it now.")
     return 0
 
 
@@ -205,6 +236,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
 COMMANDS = {
     "auth": cmd_auth, "whoami": cmd_whoami, "playlists": cmd_playlists, "channels": cmd_channels,
     "run": cmd_run, "preview": cmd_preview, "serve": cmd_serve, "snapshots": cmd_snapshots, "restore": cmd_restore,
+    "llm-key": cmd_llm_key,
 }
 AUTH_EXPIRED = (
     "Google sign-in expired or was revoked - run: py -3.12 -m uv run python -m app.cli auth "

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from app import alert as alert_module
-from app import auth
+from app import auth, llm
 from app.config import Settings
 from app.web import auth as web_auth
 
@@ -221,6 +221,25 @@ def test_alert_email_is_stored_as_the_alert_credential_on_stdin():
                      r"--name=alert-webhook - \"\$CRED_DIR/alert-webhook\.cred\.new\"", block)
     assert "alert-email" in text("ytps-alert@.service") and "setup.sh alert-email" in (
         DEPLOY.parent / "docs" / "REMOTE.md").read_text(encoding="utf-8")
+
+
+def test_llm_key_is_optional_and_never_named_by_the_unit_files():
+    # a unit that names a credential whose file is missing does not start, and the model key is optional
+    for name in SERVICES:
+        assert llm.SECRET_NAME not in text(name), name
+    script = text("setup.sh")
+    assert f"\nLLM_KEY={llm.SECRET_NAME}\n" in script and "\nLLM_UNITS=(ytps.service ytps-run.service)\n" in script
+    assert "\n  llm-key) import_llm_key ;;\n" in script and "\n  llm-key-remove) remove_llm_key ;;\n" in script
+    block = script.split("import_llm_key() {", 1)[1].split("\n}\n", 1)[0]
+    assert re.search(r"read -rs", block)  # hidden prompt
+    # the key reaches systemd-creds on stdin, and the drop-ins are written only after the file is in place
+    encrypt = re.search(r'printf \'%s\' "\$value" \| systemd-creds encrypt --name="\$LLM_KEY" - '
+                        r'"\$CRED_DIR/\$LLM_KEY\.cred\.new"', block)
+    assert encrypt and block.index("mv -f") < block.index("llm-key.conf") < block.index("systemctl daemon-reload")
+    assert 'LoadCredentialEncrypted=%s:%s' in block and "$unit.d/llm-key.conf" in block
+    remove = script.split("remove_llm_key() {", 1)[1].split("\n}\n", 1)[0]
+    assert remove.index("llm-key.conf") < remove.index("daemon-reload") < remove.index('rm -f "$CRED_DIR/$LLM_KEY.cred"')
+    assert "setup.sh llm-key" in (DEPLOY.parent / "docs" / "REMOTE.md").read_text(encoding="utf-8")
 
 
 def test_push_installs_every_unit():

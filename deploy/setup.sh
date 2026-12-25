@@ -7,6 +7,8 @@
 #   sudo bash setup.sh alert-email     email failed-run alerts from a Gmail account to itself: asks for the address and
 #                                      a Google app password, and saves them as the alert-webhook credential
 #   sudo bash setup.sh session-key     generate a random session-key credential (signs sign-in cookies)
+#   sudo bash setup.sh llm-key         optional: save an Anthropic API key for topic filter nodes and let the two
+#                                      services load it; "llm-key-remove" takes it away again
 #   sudo bash setup.sh check           confirm every credential decrypts and the env file is filled in
 #
 # Secrets only ever travel on stdin into systemd-creds; they are never echoed, logged or passed as arguments.
@@ -24,6 +26,10 @@ declare -A UV_SHA256=(
   [x86_64]=f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
 )
 CREDENTIALS=(refresh-token login-client-secret session-key)
+# The optional model key. The unit files in the repo never name it: a unit that names a credential whose file is
+# missing does not start. A drop-in per unit, written only once the file exists, adds it. push.sh leaves drop-ins alone.
+LLM_KEY=anthropic-api-key
+LLM_UNITS=(ytps.service ytps-run.service)
 
 die() {
   printf 'setup.sh: %s\n' "$*" >&2
@@ -90,6 +96,9 @@ OWNER_TAILSCALE_LOGIN=
 # DAILY_QUOTA_BUDGET=8000
 # TICK_QUOTA_CEILING=9500
 # MAX_FILED_PER_RUN=25
+# Topic filter nodes (optional, paid; the key is the anthropic-api-key credential: setup.sh llm-key)
+# LLM_DAILY_CALL_CAP=200
+# LLM_MODEL=claude-haiku-5-5
 # BIND_PORT=8765
 ENV
 }
@@ -173,6 +182,44 @@ new_session_key() {
   printf 'Saved a new session-key (encrypted). Restart to use it: sudo systemctl restart ytps\n'
 }
 
+import_llm_key() {
+  need_root
+  local value="" unit
+  [[ -d $CRED_DIR ]] || die "$CRED_DIR is missing; run 'sudo bash setup.sh' first"
+  [[ ${YTPS_PLAIN_CREDENTIALS:-0} != 1 ]] || die "llm-key needs encrypted credentials (systemd 250 or newer)"
+  if [[ -t 0 ]]; then
+    read -rsp "Paste the Anthropic API key (input hidden), then press Enter: " value
+    printf '\n' >&2
+  else
+    IFS= read -r value || [[ -n $value ]] # piped, maybe without a final newline
+  fi
+  value=${value//[$'\r\n\t ']/}
+  [[ -n $value ]] || die "empty input; nothing saved"
+  printf '%s' "$value" | systemd-creds encrypt --name="$LLM_KEY" - "$CRED_DIR/$LLM_KEY.cred.new"
+  value=""
+  chmod 0600 "$CRED_DIR/$LLM_KEY.cred.new"
+  mv -f "$CRED_DIR/$LLM_KEY.cred.new" "$CRED_DIR/$LLM_KEY.cred"
+  for unit in "${LLM_UNITS[@]}"; do
+    install -d -m 0755 -o root -g root "/etc/systemd/system/$unit.d"
+    printf '# written by setup.sh llm-key\n[Service]\nLoadCredentialEncrypted=%s:%s\n' "$LLM_KEY" "$CRED_DIR/$LLM_KEY.cred" \
+      >"/etc/systemd/system/$unit.d/llm-key.conf"
+  done
+  systemctl daemon-reload
+  printf 'Saved the Anthropic API key (encrypted). Restart to use it: sudo systemctl restart ytps\n'
+}
+
+remove_llm_key() {
+  need_root
+  local unit
+  # the drop-ins go first: a unit that still names the credential would not start without the file
+  for unit in "${LLM_UNITS[@]}"; do
+    rm -f "/etc/systemd/system/$unit.d/llm-key.conf"
+  done
+  systemctl daemon-reload
+  rm -f "$CRED_DIR/$LLM_KEY.cred"
+  printf 'Removed the Anthropic API key. Restart: sudo systemctl restart ytps\n'
+}
+
 check() {
   need_root
   local name ok=1
@@ -199,6 +246,15 @@ check() {
   else
     printf 'optional alert-webhook not set: failed runs send no alert (setup.sh alert-email, or secret alert-webhook)\n'
   fi
+  # optional: without it a topic filter node leaves its videos waiting
+  if systemd-creds decrypt --name="$LLM_KEY" "$CRED_DIR/$LLM_KEY.cred" - >/dev/null 2>&1; then
+    printf 'ok       %s\n' "$LLM_KEY"
+  elif compgen -G "/etc/systemd/system/ytps*.service.d/llm-key.conf" >/dev/null; then
+    printf 'MISSING  %s, and the services are set to load it, so they will not start (setup.sh llm-key or llm-key-remove)\n' "$LLM_KEY"
+    ok=0
+  else
+    printf 'optional %s not set: topic filter nodes leave their videos waiting (setup.sh llm-key)\n' "$LLM_KEY"
+  fi
   ((ok)) || exit 1
 }
 
@@ -207,6 +263,8 @@ case ${1:-install} in
   secret) import_secret "${2:-}" ;;
   alert-email) import_alert_email ;;
   session-key) new_session_key ;;
+  llm-key) import_llm_key ;;
+  llm-key-remove) remove_llm_key ;;
   check) check ;;
-  *) die "usage: setup.sh [install | secret NAME | alert-email | session-key | check]" ;;
+  *) die "usage: setup.sh [install | secret NAME | alert-email | session-key | llm-key | llm-key-remove | check]" ;;
 esac

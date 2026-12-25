@@ -78,7 +78,8 @@ job would stop every week until you ran `auth` again.
 
 Other settings come from the environment or a `.env` file at the repo root: `DAILY_QUOTA_BUDGET` (default 8000),
 `MAX_FILED_PER_RUN` (default 25, see below), `ALLOW_ANY_PLAYLIST` (default false), `DATA_DIR` and
-`CLIENT_SECRET_PATH`.
+`CLIENT_SECRET_PATH`. The topic filter adds `LLM_MODEL`, `LLM_DAILY_CALL_CAP` and `LLM_PREVIEW_CALL_CAP`
+([Topic filter](#topic-filter-ai)).
 
 Two rules keep a run from flooding a playlist. A channel that is already known only files uploads from after its
 first run (with one day of slack for a slow feed): an older upload that turns up unseen, for example when the feed
@@ -97,6 +98,7 @@ py -3.12 -m uv run python -m app.cli run --graph graphs\mine.yaml [--dry-run] [-
 py -3.12 -m uv run python -m app.cli preview --graph graphs\mine.yaml --node <node id>
 py -3.12 -m uv run python -m app.cli snapshots [--snapshot ID]        # saved playlist states, or the items of one
 py -3.12 -m uv run python -m app.cli restore --snapshot ID [--apply]  # put a playlist back to a saved state
+py -3.12 -m uv run python -m app.cli llm-key                          # save an Anthropic API key (topic filter)
 py -3.12 -m uv run python -m app.cli serve                            # the web UI, on 127.0.0.1:8765
 ```
 
@@ -152,14 +154,58 @@ edges:
 
 A source emits videos, each filter passes or drops them, and a destination files whatever reaches it. A node can
 have several outgoing edges, so one source can feed several branches. The loader rejects unknown node types, bad
-parameters, cycles and unreachable destinations, naming the node. `filter.llm` and `router.llm` are reserved for a
-later version and fail at run time today.
+parameters, cycles and unreachable destinations, naming the node. `filter.llm` filters by topic with a model
+([Topic filter](#topic-filter-ai)). `router.llm` is reserved for a later version and fails at run time today.
 
 Find the ids with the tool: `channels` prints the `UC...` channel id of each subscription, and `playlists` prints the
 `PL...` id of each playlist you own. A destination must be a playlist you own.
 
 The first time a channel is seen, its current feed is marked as seen so the back catalogue is not filed. Pass
 `--backfill 5` to take the newest five videos of each new channel instead.
+
+## Topic filter (AI)
+
+A `filter.llm` node keeps the videos that are about a topic you describe, for a channel that mixes subjects:
+
+```yaml
+  - id: research
+    type: filter.llm
+    params:
+      prompt: machine learning research papers   # what to keep, in plain words
+      # min_confidence: 0.5                      # a yes the model is less sure of than this drops the video
+      # model: claude-haiku-5-5                  # default: LLM_MODEL
+```
+
+In the Rules tab it is the **Topic filter (AI)** node. A small Claude model reads the video's title, the first 1,500
+characters of its description and its tags, and answers yes or no with how sure it is and a one-line reason. Preview
+and the dry run show that reason for every video. It does not see the transcript or the picture.
+
+**It costs money.** Every other part of this tool is free; this node calls the Anthropic API, which bills per call.
+With the default model a video is a few hundredths of a US cent (an estimate from the list price, not a measured
+bill). It needs an API key from the [Claude Console](https://platform.claude.com/), kept in the secret store like
+the other secrets and never in a file or the rules:
+
+```bash
+py -3.12 -m uv run python -m app.cli llm-key          # local: hidden prompt, saved in the OS keychain
+sudo bash /opt/ytps/deploy/setup.sh llm-key           # on the server, see docs/REMOTE.md
+```
+
+What keeps it cheap and safe:
+
+- **Each video is asked about once.** The answer is saved in `state.db` by video and by question (the prompt and the
+  model), and a run, a dry run and a preview all reuse it. Change the prompt and the videos are asked about again.
+  A preview's answers are saved too, so the next run does not pay for them a second time.
+- **A daily limit.** At most `LLM_DAILY_CALL_CAP` calls (default 200) per Pacific day, next to the quota budget, and a
+  preview asks about at most `LLM_PREVIEW_CALL_CAP` videos it has no answer for (default 25). The Activity tab shows
+  the day's count.
+- **No answer means wait, never a guess.** When the model cannot be asked (no key, the limit, the API is down, an
+  answer that is not a clear yes or no), the video is neither filed nor dropped. It is not filed by another branch
+  either. It stays unseen, the run's report says why, and the next run asks again; a video that failed is retried
+  after two hours. A run that leaves videos waiting still exits 0, so it sends no failure alert. After three days
+  without an answer the video is given up: marked seen, not filed, and listed in the run's errors.
+- **The run stops asking** after three failed calls in a row, or at once when the key is refused or rate limited.
+
+Runs are otherwise unchanged: a graph without this node never loads the Anthropic library or reads the key.
 
 ## Preview and dry run
 
@@ -294,7 +340,8 @@ py -3.12 -m uv run pytest -q
 ```
 
 No test uses the network, the real keychain or the real API. A fake YouTube client and synthetic RSS feeds stand in,
-and `tests/test_e2e.py` runs the example graph through a dry run, a run, a repeat run and a simulated crash.
+and `tests/test_e2e.py` runs the example graph through a dry run, a run, a repeat run and a simulated crash. The
+topic filter is tested with scripted model answers; a test that tried to build a real Anthropic client would fail.
 
 ## Limitations
 
@@ -303,13 +350,13 @@ and `tests/test_e2e.py` runs the example graph through a dry run, a run, a repea
   of uploads bigger than that gap between two runs can still be missed, so run the job at least daily.
 - Watch Later is not accessible through the API.
 - Filters see only what YouTube returns for a video: title, description, tags, duration, category. Nothing reads the
-  transcript or the picture.
+  transcript or the picture, the topic filter included.
 - One account, one machine. The state lives in `data/state.db`.
 
 ## Roadmap
 
-- An LLM filter and router node that sorts by what a video is about, with a Review playlist for low-confidence
-  videos. The graph format already reserves `filter.llm` and `router.llm`.
+- An LLM router node that sorts videos into several playlists by what they are about, with a Review playlist for
+  low-confidence videos. The graph format already reserves `router.llm`. (The topic filter, `filter.llm`, exists.)
 
 ## License
 

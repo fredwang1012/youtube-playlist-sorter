@@ -274,7 +274,7 @@ def test_non_string_edge_endpoints():
 
 
 def test_unreachable_reserved_node_still_fails_fast():
-    g = graph([src(), dest(), filt("brain", "filter.llm", prompt="x")], [{"from": "s", "to": "d"}])
+    g = graph([src(), dest(), filt("brain", "router.llm", prompt="x")], [{"from": "s", "to": "d"}])
     with pytest.raises(NotImplementedInThisVersion, match="brain"):
         execute(g, [vid()], NOW)
 
@@ -360,14 +360,107 @@ def test_required_channels():
     assert required_channels(g2, lambda: ["UC" + "s" * 22]) == {"UC" + "s" * 22}
 
 
-def test_reserved_types_validate_but_raise():
-    for typ in ("filter.llm", "router.llm"):
-        g = graph([src(), filt("brain", typ, prompt="is it cooking?"), dest()],
-                  [{"from": "s", "to": "brain"}, {"from": "brain", "to": "d"}])
-        with pytest.raises(NotImplementedInThisVersion, match="brain"):
-            execute(g, [], NOW)
-    assert "'brain'" in errors_of({"version": 1, "nodes": [src(), filt("brain", "filter.llm"), dest()],
+def test_reserved_router_validates_but_raises():
+    g = graph([src(), filt("brain", "router.llm", prompt="is it cooking?"), dest()],
+              [{"from": "s", "to": "brain"}, {"from": "brain", "to": "d"}])
+    with pytest.raises(NotImplementedInThisVersion, match="brain"):
+        execute(g, [], NOW)
+    assert "'brain'" in errors_of({"version": 1, "nodes": [src(), filt("brain", "router.llm"), dest()],
                                    "edges": [{"from": "s", "to": "brain"}, {"from": "brain", "to": "d"}]})
+
+
+# --- the topic filter (filter.llm); the model itself is tested in test_llm.py ---
+
+class ScriptedJudge:
+    """Answers by video id; a video it has no answer for waits."""
+
+    def __init__(self, **answers):
+        self.answers = answers
+        self.asked = []
+
+    def decide(self, params, video):
+        self.asked.append((params.prompt, video.video_id))
+        answer = self.answers.get(video.video_id)
+        return (answer, f"model says {answer}") if answer else ("wait", "the model could not be reached")
+
+
+def topic_graph(**settings):
+    """s -> topic -> d, and s -> other: one playlist behind the topic filter and one beside it."""
+    return graph(
+        [src(), filt("topic", "filter.llm", prompt="cooking"), dest(), dest("other", PL2)],
+        [{"from": "s", "to": "topic"}, {"from": "topic", "to": "d"}, {"from": "s", "to": "other"}], **settings)
+
+
+def test_topic_filter_passes_and_drops_by_the_judges_answer():
+    g = topic_graph()
+    judge = ScriptedJudge(v1="pass", v2="drop")
+    r = execute(g, [vid("v1"), vid("v2")], NOW, judge=judge)
+    assert sorted(r.filings) == [("v1", PL1), ("v1", PL2), ("v2", PL2)] and r.waiting == {}
+    assert [(t.node_id, t.outcome, t.reason) for t in r.traces["v2"] if t.node_id == "topic"] == [
+        ("topic", "drop", "model says drop")]
+    assert judge.asked == [("cooking", "v1"), ("cooking", "v2")]
+    assert r.node_counts["topic"] == {"pass": 1, "drop": 1}
+
+
+@pytest.mark.parametrize("multi_match", ["all", "first"])
+def test_a_video_without_an_answer_is_filed_nowhere(multi_match):
+    # "other" sorts before "topic", so the walk reaches that playlist before the model is asked
+    r = execute(topic_graph(multi_match=multi_match), [vid("v1"), vid("v2")], NOW, judge=ScriptedJudge(v2="pass"))
+    waits_at_first = multi_match == "all"  # with "first" the walk stops at the playlist and never asks
+    if waits_at_first:
+        assert r.waiting == {"v1": "the model could not be reached"}
+        assert [f for f in r.filings if f[0] == "v1"] == []
+        assert [(t.node_id, t.outcome) for t in r.traces["v1"]] == [("s", "pass"), ("other", "wait"), ("topic", "wait")]
+        assert "waits for the topic filter at 'topic'" in r.traces["v1"][1].reason
+        assert r.node_counts["other"] == {"file": 1, "wait": 1} and r.node_counts["topic"] == {"pass": 1, "wait": 1}
+        assert sorted(f for f in r.filings if f[0] == "v2") == [("v2", PL1), ("v2", PL2)]
+    else:
+        assert r.waiting == {} and sorted(r.filings) == [("v1", PL2), ("v2", PL2)]
+
+
+def test_waiting_stops_the_walk_before_later_sources_and_filters():
+    g = graph(
+        [src("a"), src("b"), filt("topic", "filter.llm", prompt="cooking"),
+         filt("zz", "filter.keyword", include=["recipe"]), dest()],
+        [{"from": "a", "to": "topic"}, {"from": "topic", "to": "d"}, {"from": "b", "to": "zz"}, {"from": "zz", "to": "d"}])
+    r = execute(g, [vid()], NOW, judge=ScriptedJudge())
+    assert r.filings == [] and [t.node_id for t in r.traces["v1"]] == ["a", "topic"]
+
+
+def test_topic_filter_needs_a_judge():
+    with pytest.raises(ValueError, match="pass a judge"):
+        execute(topic_graph(), [], NOW)
+    # an unreachable one too: a graph is either runnable or not
+    g = graph([src(), dest(), filt("brain", "filter.llm", prompt="x")], [{"from": "s", "to": "d"}])
+    with pytest.raises(ValueError, match="pass a judge"):
+        execute(g, [vid()], NOW)
+    assert execute(g, [vid()], NOW, judge=ScriptedJudge()).filings == [("v1", PL1)]
+
+
+@pytest.mark.parametrize("params, message", [
+    ({}, "prompt"),
+    ({"prompt": "  "}, "must not be blank"),
+    ({"prompt": "x" * 1001}, "longer than 1000"),
+    ({"prompt": "x", "model": "two words"}, "model id"),
+    ({"prompt": "x", "model": ""}, "model id"),
+    ({"prompt": "x", "min_confidence": 1.5}, "between 0 and 1"),
+    ({"prompt": "x", "min_confidence": "0.5"}, "must be a number"),
+    ({"prompt": "x", "min_confidence": True}, "must be a number"),
+    ({"prompt": "x", "temperature": 0}, "temperature"),
+])
+def test_topic_filter_params_are_checked(params, message):
+    assert message in errors_of({"version": 1, "nodes": [src(), filt("topic", "filter.llm", **params), dest()],
+                                 "edges": [{"from": "s", "to": "topic"}, {"from": "topic", "to": "d"}]})
+
+
+def test_topic_filter_params_defaults():
+    g = graph([src(), filt("topic", "filter.llm", prompt="cooking", min_confidence=1), dest()],
+              [{"from": "s", "to": "topic"}, {"from": "topic", "to": "d"}])
+    p = g.nodes["topic"].params
+    assert (p.prompt, p.model, p.min_confidence) == ("cooking", None, 1.0)
+    g = graph([src(), filt("topic", "filter.llm", prompt="cooking", model="claude-haiku-5-5"), dest()],
+              [{"from": "s", "to": "topic"}, {"from": "topic", "to": "d"}])
+    assert g.nodes["topic"].params.min_confidence == 0.5
 
 
 def test_node_ui_key_is_allowed_and_ignored():
