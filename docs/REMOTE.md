@@ -279,7 +279,7 @@ Check now just reports "No rules yet. Create them in the Rules tab." and changes
 5. **Owner's phone:** pick the queue playlist (Queue tab, type its name to confirm).
 6. **Rules.** Create the rules in the Rules tab and Save, or copy the laptop's graph once (laptop):
    `ssh HOST "sudo -n -u ytps tee /var/lib/ytps/mine.yaml >/dev/null" < graphs/mine.yaml`. Press **Preview** in the
-   Rules tab first: it is a dry run.
+   Rules tab first: it tries the rules on each channel's latest videos and files nothing.
 7. **Owner's phone:** press **Check now** and wait for the result. It reports what was filed, not "No rules yet". Add a
    test video to the queue playlist by hand in the YouTube app, refresh, tick it, and check it is gone from the
    playlist in YouTube.
