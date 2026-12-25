@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
 from app import jobs, queue
+from app import preview as previewer
 from app import run as runner
 from app.config import Settings
 from app.graph import Graph, GraphError, NotImplementedInThisVersion, parse_graph
@@ -122,16 +123,21 @@ def build_router(cfg: Settings, deps: "Deps") -> APIRouter:
         except GraphError as err:
             return None, err.errors
         if cfg.allow_any_playlist:
-            return graph, []
+            return graph, []  # nothing to ask YouTube
         now = deps.now()
         with open_state() as state, youtube(state, now) as yt:
-            owned = owned_playlists(yt, now, fresh=True)
-        errors = [
+            return graph, foreign_playlists(graph, yt, now)
+
+    def foreign_playlists(graph: Graph, yt: Any, now: datetime) -> list[str]:
+        """An error for every destination that is not one of the owner's playlists."""
+        if cfg.allow_any_playlist:
+            return []
+        owned = owned_playlists(yt, now, fresh=True)
+        return [
             f"node {n.id!r}: playlist {n.params.playlist_id} is not one of your playlists"
             for n in graph.nodes.values()
             if n.type == "destination.playlist" and n.params.playlist_id not in owned
         ]
-        return graph, errors
 
     @router.get("/me")
     def me(email: str = Depends(owner)) -> dict:
@@ -240,15 +246,32 @@ def build_router(cfg: Settings, deps: "Deps") -> APIRouter:
         scratch = State.throwaway_copy(cfg.data_dir / "state.db")  # writes stay in memory
         try:
             with open_state() as state, youtube(state, now) as yt:  # the real state only gets the units spent
-                report = runner.run(
-                    graph, yt, scratch, yt.meter, now, cfg.daily_quota_budget,
-                    allow_any_playlist=cfg.allow_any_playlist, dry_run=True, fetch=deps.fetch,
-                    max_filed=cfg.max_filed_per_run,
+                before = yt.meter.total
+                errors = foreign_playlists(graph, yt, now)
+                if errors:
+                    return JSONResponse({"errors": errors}, 422)
+                result = previewer.preview(
+                    graph, yt, scratch, now, deps.fetch, max_filed=cfg.max_filed_per_run
                 )
+                units = yt.meter.total - before
         except NotImplementedInThisVersion as err:
             return JSONResponse({"errors": [str(err)]}, 422)
         finally:
             scratch.close()
-        return {"report": runner.render(report, graph)}
+        return {
+            "per_channel": result.per_channel,
+            "channels": result.channels,
+            "units": units,
+            "videos": [{
+                "id": t.video.video_id,
+                "title": t.video.title,
+                "published_at": t.video.published_at.isoformat(),
+                "duration_seconds": t.video.duration_seconds,
+                "new": t.new,
+                "trace": [{"node": e.node_id, "outcome": e.outcome, "reason": e.reason} for e in t.trace],
+            } for t in result.tested],
+            "held": [{"id": v.video_id, "title": v.title} for v in result.held],
+            "notes": result.notes,
+        }
 
     return router

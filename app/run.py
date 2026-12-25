@@ -14,7 +14,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from app import snapshots
-from app.detect import Detection, Video, detect_new
+from app.detect import Video, detect_new
 from app.graph import Graph, RunResult, execute, required_channels
 from app.rss import Fetcher, fetch_url
 from app.state import State
@@ -102,9 +102,10 @@ def resolve_subscriptions(yt: YouTubeAPI, state: State, now: datetime) -> set[st
     return set(ids)
 
 
-def detect_recent(
-    graph: Graph, yt: YouTubeAPI, state: State, now: datetime, fetch: Fetcher, backfill: int
-) -> tuple[Detection, set[str] | None]:
+def channels_to_read(
+    graph: Graph, yt: YouTubeAPI, state: State, now: datetime
+) -> tuple[list[str], set[str] | None, bool]:
+    """(channel ids, the subscriptions if the graph uses them, whether a node needs to know which videos are Shorts)."""
     subs: set[str] | None = None
 
     def resolver() -> set[str]:
@@ -114,7 +115,7 @@ def detect_recent(
 
     channels = sorted(required_channels(graph, resolver))
     need_shorts = any(n.type == "filter.shorts" for n in graph.nodes.values())
-    return detect_new(channels, yt, state, lambda: now, fetch=fetch, backfill=backfill, need_shorts=need_shorts), subs
+    return channels, subs, need_shorts
 
 
 def hold_back(videos: list[Video], state: State, now: datetime) -> tuple[list[Video], list[Video], list[Video]]:
@@ -402,7 +403,8 @@ def _run(ctx: _Ctx, graph: Graph, allow_any: bool, fetch: Fetcher, backfill: int
                 if ctx.stop:
                     return
 
-    detection, subs = detect_recent(graph, yt, state, now, fetch, backfill)
+    channels, subs, need_shorts = channels_to_read(graph, yt, state, now)
+    detection = detect_new(channels, yt, state, lambda: now, fetch=fetch, backfill=backfill, need_shorts=need_shorts)
     report.new_videos = len(detection.videos)
     report.fallback_channels = len(detection.fallback_channels)
     report.ignored_old = len(detection.ignored_old)
@@ -559,12 +561,3 @@ def _render_nodes(report: Report) -> list[str]:
         lines.append(f"  {nid}: {stats}")
         lines += [f"      {t}" for t in titles]
     return lines
-
-
-def preview_node(graph: Graph, node_id: str, yt, state, now, fetch, backfill) -> list[Video]:
-    """Recent unseen videos that pass the node (read-only: `state` must be a throwaway copy)."""
-    detection, subs = detect_recent(graph, yt, state, now, fetch, backfill)
-    videos, _held, _expired = hold_back(detection.videos, state, now)  # as a real run would: they are not filed yet
-    result = execute(graph, videos, now, subscriptions=subs)
-    by_id = {v.video_id: v for v in videos}
-    return [by_id[vid] for vid, trace in result.traces.items() if any(t.node_id == node_id and t.outcome != "drop" for t in trace)]

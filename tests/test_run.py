@@ -376,15 +376,6 @@ def test_error_mapping_for_duplicates_and_full_playlists():
     assert isinstance(_map_error(http_error(403, "playlistContainsMaximumNumberOfVideos"), "x"), PlaylistFullError)
 
 
-def test_preview_node_is_read_only(state):
-    snap = State.throwaway_copy()
-    snap.mark_channel_known(CH, KNOWN_SINCE)
-    passing = runner.preview_node(keyword_graph("v1"), "kw", FakeYT(), snap, NOW, fetcher(["v1", "v2"]), 0)
-    snap.close()
-    assert [v.video_id for v in passing] == ["v1"]
-    assert state.seen(["v1", "v2"]) == set()
-
-
 # --- CLI ---
 
 def test_cli_auth_expired_exit_2(monkeypatch, capsys):
@@ -463,8 +454,10 @@ def test_cli_dry_run_and_preview_end_to_end(monkeypatch, capsys, tmp_path):
     assert cli.main(["run", "--graph", str(gpath), "--dry-run", "--backfill", "5"]) == 0
     assert "DRY RUN" in capsys.readouterr().out
     assert yt.inserts == [] and only_quota_was_written(yt.meter.total)
+    assert cli.main(["run", "--graph", str(gpath)]) == 0  # now v1 has been seen
+    capsys.readouterr()
     assert cli.main(["preview", "--graph", str(gpath), "--node", "s"]) == 0
-    assert "v1" in capsys.readouterr().out
+    assert "1 pass, 0 drop" in (out := capsys.readouterr().out) and "v1  title v1" in out
     assert cli.main(["preview", "--graph", str(gpath), "--node", "nope"]) == 1
     capsys.readouterr()
 
@@ -732,14 +725,12 @@ def test_held_video_is_given_up_after_seven_days(state):
     assert state.kv_get(runner.HOLD_KEY + "v1") is None
 
 
-def test_dry_run_and_preview_hold_the_same_videos(state):
+def test_dry_run_holds_videos_that_have_not_aired(state):
     yt = FakeYT()
     yt.live = {"v1": "upcoming"}
     r = go(graph(), yt, state, ["v1", "v2"], dry_run=True)
     assert r.held == 1 and sum(r.projected.values()) == 1 and yt.inserts == []
     assert "Held until they air: 1" in runner.render(r)
-    shown = runner.preview_node(graph(), "d0", yt, state, NOW, fetcher(["v1", "v2"]), 0)
-    assert [v.video_id for v in shown] == ["v2"]
 
 
 def test_no_shorts_node_files_a_short_ordinary_video_and_drops_a_real_short(state):

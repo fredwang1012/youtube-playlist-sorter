@@ -245,6 +245,7 @@ h3 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 .rnode-kind { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
 .rnode-id { font-weight: 700; font-size: 13px; overflow-wrap: anywhere; }
 .rnode-sum { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rnode-tally { margin-top: 4px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .rnode .react-flow__handle { width: 14px; height: 14px; background: var(--surface); border: 2px solid var(--muted); }
 .rnode .react-flow__handle-top { top: -8px; }
 .rnode .react-flow__handle-bottom { bottom: -8px; }
@@ -276,10 +277,20 @@ h3 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 .error-list, .warn-list { margin: 12px 0 8px; padding-left: 18px; font-size: 14px; display: flex; flex-direction: column; gap: 6px; }
 .error-list { color: var(--danger); }
 .warn-list { color: var(--warn); }
-.report {
-  margin: 12px 0 0; padding: 10px; border-radius: 8px; background: var(--surface-2);
-  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+.preview { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+.preview .notice { margin: 0; }
+.preview-head { display: flex; justify-content: space-between; align-items: baseline; padding-top: 14px; border-top: 1px solid var(--line); }
+.preview-jump { margin-top: 12px; }
+.preview summary { cursor: pointer; font-size: 14px; font-weight: 600; }
+.preview-nodes, .preview-videos { list-style: none; margin: 0; padding: 0; }
+.preview-node {
+  width: 100%; display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; min-height: 42px;
+  border: 0; border-bottom: 1px solid var(--line); background: none; font-size: 14px; text-align: left; cursor: pointer;
 }
+.preview-node > :first-child { font-weight: 600; overflow-wrap: anywhere; }
+.preview-node > :last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.preview-videos li { display: flex; flex-direction: column; gap: 1px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.preview-videos a { color: inherit; font-size: 14px; line-height: 1.3; overflow-wrap: anywhere; }
 
 @media (min-width: 900px) {
   .sheet {
