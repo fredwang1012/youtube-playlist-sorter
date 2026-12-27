@@ -93,6 +93,8 @@ export interface RunSummary {
   budget?: number;
   waiting?: number; // videos the topic filter has no answer for yet; asked again next run
   llm_calls?: number; // model calls this run
+  feeds_failed?: number; // channels whose free feed was down and that were read through the API instead (1 unit each)
+  feed_errors?: Record<string, number>; // why those feeds failed -> how many channels
 }
 
 export interface RunRow {

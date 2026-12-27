@@ -12,6 +12,7 @@ from httplib2 import Response
 from app import auth, cli, run as runner
 from app.config import settings
 from app.graph import parse_graph
+from app.rss import RssError
 from app.state import State
 from app.youtube import (
     DELETE_COST,
@@ -748,6 +749,56 @@ def test_no_shorts_node_files_a_short_ordinary_video_and_drops_a_real_short(stat
     fresh_meter(yt)
     go(graph(), yt, state, ["v9"])  # no Shorts filter in the graph: the list is not read
     assert yt.calls.count("shorts") == 1
+
+
+# --- a feed outage ---
+
+class OutageYT(FakeYT):
+    """The channel's uploads playlist holds the same videos the feed would have shown."""
+
+    def __init__(self, uploads):
+        super().__init__()
+        self.uploads = uploads
+
+    def channels_uploads_playlist(self, channel_id):
+        self._read("uploads_playlist")
+        return "UU" + channel_id[2:]
+
+    def playlist_items(self, playlist_id, max_items):
+        self._read("playlist_items")
+        return [{"snippet": {"title": f"t {v}", "publishedAt": "2026-10-29T12:00:00Z"},
+                 "contentDetails": {"videoId": v}} for v in self.uploads[:max_items]]
+
+
+def feed_down(_url):
+    raise RssError("Could not fetch feed: HTTP Error 404: Not Found")
+
+
+def test_a_feed_outage_is_reported_with_its_reason_and_costs_one_read_from_the_second_run(state):
+    yt = OutageYT(["v1"])
+    r = runner.run(graph(), yt, state, yt.meter, NOW, 8000, fetch=feed_down, sleep=lambda _s: None)
+    assert yt.inserts == [(PL1, "v1")] and r.errors == [] and r.flood_skipped == 0  # an outage is not a failed run
+    assert r.fallback_channels == 1 and r.feed_errors == {"HTTP Error 404: Not Found": 1}
+    assert "1 channel(s) read via the uploads playlist: the feed failed for 1 (HTTP Error 404: Not Found: 1)" \
+        in runner.render(r)
+    summary = state.recent_runs(1)[0]["summary"]
+    assert summary["feeds_failed"] == 1 and summary["feed_errors"] == {"HTTP Error 404: Not Found": 1}
+    assert yt.calls.count("uploads_playlist") == 1
+
+    yt.uploads = ["v2", "v1"]
+    yt.calls.clear()
+    fresh_meter(yt)
+    r = runner.run(graph(), yt, state, yt.meter, NOW + timedelta(minutes=30), 8000, fetch=feed_down,
+                   sleep=lambda _s: None)
+    assert yt.inserts == [(PL1, "v1"), (PL1, "v2")]
+    assert yt.calls.count("uploads_playlist") == 0 and yt.calls.count("playlist_items") == 1
+
+
+def test_a_run_with_healthy_feeds_says_nothing_about_feeds(state):
+    yt = FakeYT()
+    r = go(graph(), yt, state, ["v1"])
+    assert r.feed_errors == {} and "uploads playlist" not in runner.render(r)
+    assert "feeds_failed" not in state.recent_runs(1)[0]["summary"]
 
 
 # --- old uploads and the per-run limit ---

@@ -1,5 +1,5 @@
 """Preview: the rules tried on each channel's latest uploads, seen before or not, without touching the state."""
-from app import preview as pv
+from app import detect, preview as pv
 from app.graph import parse_graph
 from app.state import State
 from app.youtube import NotFoundError
@@ -92,6 +92,22 @@ def test_a_broken_feed_reads_the_uploads_list_and_a_dead_channel_is_noted(state)
     yt.channels_uploads_playlist = dead
     p = pv.preview(graph(), yt, state, NOW, lambda _url: b"not a feed")
     assert p.tested == [] and p.notes == [f"channel {CH}: NotFoundError"]
+
+
+def test_a_broken_feed_uses_the_uploads_list_a_run_kept_and_keeps_nothing_itself(state):
+    item = {"snippet": {"title": "t", "publishedAt": "2026-10-12T00:00:00Z"}, "contentDetails": {"videoId": "v7"}}
+    yt = FakeYT()
+    looked_up, asked = [], []
+    yt.channels_uploads_playlist = lambda ch: looked_up.append(ch) or "UU" + ch[2:]
+    yt.playlist_items = lambda playlist, max_items: asked.append(playlist) or [item]
+
+    before = list(state._db.iterdump())
+    pv.preview(graph(), yt, state, NOW, lambda _url: b"not a feed")
+    assert looked_up == [CH] and list(state._db.iterdump()) == before  # a preview writes nothing, this id included
+
+    state.kv_set(detect.UPLOADS_KEY + CH, "UUkept", NOW)  # a run's fallback kept it
+    p = pv.preview(graph(), yt, state, NOW, lambda _url: b"not a feed")
+    assert looked_up == [CH] and asked[-1] == "UUkept" and [t.video.video_id for t in p.tested] == ["v7"]
 
 
 def test_more_new_videos_than_a_run_files_is_noted(state):

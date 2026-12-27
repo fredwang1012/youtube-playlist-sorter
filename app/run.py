@@ -92,7 +92,8 @@ class Report:
     video_titles: dict[str, str] = field(default_factory=dict)
     node_labels: dict[str, str] = field(default_factory=dict)
     projected: Counter = field(default_factory=Counter)
-    fallback_channels: int = 0
+    fallback_channels: int = 0  # channels read via the uploads playlist (1 unit each, 2 the first time)
+    feed_errors: dict[str, int] = field(default_factory=dict)  # why feeds failed -> how many channels
 
 
 def _destinations(graph: Graph) -> dict[str, str | None]:
@@ -359,6 +360,9 @@ def _summary(r: Report, trigger: str | None) -> dict:
         summary["llm_calls"] = r.llm_calls
     if r.ignored_old:
         summary["ignored_old"] = r.ignored_old
+    if r.feed_errors:  # YouTube's feeds were down for these channels; they were read through the API instead
+        summary["feeds_failed"] = sum(r.feed_errors.values())
+        summary["feed_errors"] = dict(r.feed_errors)
     if r.flood_skipped:
         summary["flood_skipped"] = r.flood_skipped
         summary["error"] = next(e for e in r.errors if e.startswith(LIMIT_PREFIX))  # the failure alert quotes this
@@ -428,6 +432,7 @@ def _run(ctx: _Ctx, graph: Graph, allow_any: bool, fetch: Fetcher, backfill: int
     detection = detect_new(channels, yt, state, lambda: now, fetch=fetch, backfill=backfill, need_shorts=need_shorts)
     report.new_videos = len(detection.videos)
     report.fallback_channels = len(detection.fallback_channels)
+    report.feed_errors = dict(detection.feed_errors.most_common())
     report.ignored_old = len(detection.ignored_old)
     for ch, kind in detection.errors:
         report.errors.append(f"channel {ch}: {kind}")
@@ -556,7 +561,10 @@ def render(report: Report, graph: Graph | None = None) -> str:
         lines += [f"  {e}" for e in report.config_errors]
     lines.append(f"{'DRY RUN - nothing written. ' if report.dry_run else ''}New videos: {report.new_videos}")
     if report.fallback_channels:
-        lines.append(f"  ({report.fallback_channels} channel(s) read via the uploads playlist because RSS failed)")
+        failed = sum(report.feed_errors.values())
+        why = "; ".join(f"{reason}: {n}" for reason, n in report.feed_errors.items())
+        because = f"the feed failed for {failed} ({why})" if failed else "their feed may not show every new upload"
+        lines.append(f"  ({report.fallback_channels} channel(s) read via the uploads playlist: {because})")
     if report.held:
         lines.append(f"Held until they air: {report.held} (premieres and live streams; checked again next run)")
     if report.waiting:
