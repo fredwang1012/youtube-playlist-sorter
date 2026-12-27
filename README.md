@@ -241,7 +241,7 @@ on a server's meter.
 | `videos.list` | 1 unit per 50 videos |
 | `playlists.list` (my playlists) | 1 unit |
 | `subscriptions.list` | 1 unit per page of 50, cached for 24 hours |
-| `channels.list` + `playlistItems.list` (uploads fallback, per channel) | 2 units |
+| `playlistItems.list` (uploads fallback, per channel) | 1 unit, plus 1 for `channels.list` the first time for a channel |
 | `playlistItems.list` (check after a crash) | 1 unit |
 | `playlistItems.list` (a channel's Shorts list, only when the graph has a Shorts filter) | 1 unit per channel with a new video of 3 minutes or less |
 | `playlistItems.list` (a playlist's snapshot before a run adds to it, or the Queue tab) | 1 unit per 50 items |
@@ -346,8 +346,13 @@ topic filter is tested with scripted model answers; a test that tried to build a
 ## Limitations
 
 - An RSS feed lists only a channel's latest 15 videos. When a full feed has no video the tool has seen before, or the
-  feed fails to load, it reads the channel's uploads playlist instead (2 units), which covers a larger gap. A burst
+  feed fails to load, it reads the channel's uploads playlist instead (1 unit), which covers a larger gap. A burst
   of uploads bigger than that gap between two runs can still be missed, so run the job at least daily.
+- YouTube's feed server has outages the tool cannot prevent: in December 2026 it answered "503" for most feeds for
+  about five hours on most evenings, Pacific time. A run then reads each affected channel through the API, so
+  nothing is missed, at 1 unit per channel and run. A feed that fails is tried three times; once three channels of
+  a run have failed, the rest get one try each, which keeps the run short. The run's output and the Activity page
+  say how many feeds failed and why.
 - Watch Later is not accessible through the API.
 - Filters see only what YouTube returns for a video: title, description, tags, duration, category. Nothing reads the
   transcript or the picture, the topic filter included.

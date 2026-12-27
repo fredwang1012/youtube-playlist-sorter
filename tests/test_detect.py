@@ -359,6 +359,145 @@ def test_rss_failure_falls_back_to_uploads_playlist(state):
     assert ("playlist_items", UPLOADS, 50) in yt.calls
 
 
+# --- feed outages: what a channel whose feed is down costs, and how long the run takes ---
+
+def lookups(yt):
+    return [c for c in yt.calls if c[0] == "uploads_playlist"]
+
+
+def test_the_uploads_playlist_is_looked_up_once_and_then_kept(state):
+    state.mark_channel_known(CH, KNOWN_SINCE)
+    state.mark_seen("old", CH, NOW)
+    yt = FakeYT(uploads={UPLOADS: ["new1", "old"]})
+    run(state, yt, {CH: rss.RssError("down")})
+    assert len(lookups(yt)) == 1 and state.kv_get(detect.UPLOADS_KEY + CH)[0] == UPLOADS
+
+    later = FakeYT(uploads={UPLOADS: ["new2", "new1", "old"]})  # the feed is still down on the next run
+    out = run(state, later, {CH: rss.RssError("down")})
+    assert lookups(later) == [] and ("playlist_items", UPLOADS, 50) in later.calls  # 1 unit, not 2
+    assert [v.video_id for v in out.videos] == ["new2", "new1"]  # nothing was marked seen by detection itself
+
+
+def test_a_kept_uploads_playlist_that_youtube_no_longer_knows_is_looked_up_again(state):
+    state.mark_channel_known(CH, KNOWN_SINCE)
+    state.mark_seen("old", CH, NOW)
+    state.kv_set(detect.UPLOADS_KEY + CH, "UUstale", NOW)
+
+    class Moved(FakeYT):
+        def playlist_items(self, playlist_id, max_items):
+            if playlist_id == "UUstale":
+                self.calls.append(("playlist_items", playlist_id, max_items))
+                raise NotFoundError("Not found during playlistItems.list.")
+            return super().playlist_items(playlist_id, max_items)
+
+    yt = Moved(uploads={UPLOADS: ["new1", "old"]})
+    out = run(state, yt, {CH: rss.RssError("down")})
+    assert [v.video_id for v in out.videos] == ["new1"] and out.errors == []
+    assert state.kv_get(detect.UPLOADS_KEY + CH)[0] == UPLOADS
+
+
+def test_a_channel_that_is_gone_is_reported_and_its_kept_playlist_forgotten(state):
+    state.mark_channel_known(CH, KNOWN_SINCE)
+    state.kv_set(detect.UPLOADS_KEY + CH, UPLOADS, NOW)
+
+    class Gone(FakeYT):
+        def channels_uploads_playlist(self, channel_id):
+            raise NotFoundError("Channel not found.")
+
+        def playlist_items(self, playlist_id, max_items):
+            raise NotFoundError("Not found during playlistItems.list.")
+
+    out = run(state, Gone(), {CH: rss.RssError("down")})
+    assert out.errors == [(CH, "NotFoundError")] and out.videos == []
+    assert state.kv_get(detect.UPLOADS_KEY + CH) is None
+
+
+def test_a_quota_stop_while_reading_a_kept_playlist_still_stops_the_run(state):
+    state.mark_channel_known(CH, KNOWN_SINCE)
+    state.kv_set(detect.UPLOADS_KEY + CH, UPLOADS, NOW)
+
+    class Spent(FakeYT):
+        def playlist_items(self, playlist_id, max_items):
+            raise QuotaExceededError("quota")
+
+    with pytest.raises(QuotaExceededError):
+        run(state, Spent(), {CH: rss.RssError("down")})
+    assert state.kv_get(detect.UPLOADS_KEY + CH)[0] == UPLOADS  # only "not found" forgets the kept id
+
+
+def test_feed_failures_are_counted_by_reason(state):
+    chans = [f"UC{n:022d}" for n in range(4)]
+    for ch in chans:
+        state.mark_channel_known(ch, KNOWN_SINCE)
+    yt = FakeYT(uploads={"UU" + ch[2:]: [] for ch in chans})
+    not_found = rss.RssError("Could not fetch feed: HTTP Error 404: Not Found")
+    out = run(state, yt, {chans[0]: not_found, chans[1]: feed_xml(chans[1], []), chans[2]: not_found,
+                          chans[3]: rss.RssError("Feed is not valid XML.")})
+    assert dict(out.feed_errors) == {"HTTP Error 404: Not Found": 2, "Feed is not valid XML": 1}
+    assert out.fallback_channels == [chans[0], chans[2], chans[3]]
+
+
+def outage(state, feeds):
+    """Run detection over one channel per letter of `feeds`, in that order: "D" a feed that is down, "U" one that
+    answers. Returns the detection and how many feed requests each channel got."""
+    chans = [f"UC{n:022d}" for n in range(len(feeds))]
+    down = {ch for ch, letter in zip(chans, feeds) if letter == "D"}
+    requests = {ch: 0 for ch in chans}
+
+    def fetch(url):
+        ch = url.split("channel_id=")[1]
+        requests[ch] += 1
+        if ch in down:
+            raise rss.RssError("Could not fetch feed: HTTP Error 404: Not Found")
+        return feed_xml(ch, [])
+
+    for ch in chans:
+        state.mark_channel_known(ch, KNOWN_SINCE)
+    yt = FakeYT(uploads={"UU" + ch[2:]: [] for ch in chans})
+    out = detect_new(chans, yt, state, lambda: NOW, fetch)
+    return out, [requests[ch] for ch in chans]
+
+
+def test_in_an_outage_later_channels_get_one_feed_request_each(state):
+    out, requests = outage(state, "DDDDDDDDDD")
+    assert requests == [3, 3, 3, 1, 1, 1, 1, 1, 1, 1]  # 16 requests, not 30, and no waiting after the third channel
+    assert len(out.fallback_channels) == 10  # every channel is still read, through the API
+
+
+def test_a_feed_that_answers_in_an_outage_does_not_bring_the_retries_back(state):
+    # in the real outages about one feed in five still answers
+    out, requests = outage(state, "DDDDUDD")
+    assert requests == [3, 3, 3, 1, 1, 1, 1]
+    assert len(out.fallback_channels) == 6
+
+
+def test_the_first_three_failing_feeds_of_a_run_are_retried_wherever_they_are(state):
+    out, requests = outage(state, "UDUUDUDUD")
+    assert requests == [1, 3, 1, 1, 3, 1, 3, 1, 1]
+    assert len(out.fallback_channels) == 4
+
+
+def test_each_run_starts_with_retries_again(state):
+    _out, first = outage(state, "DDDD")
+    _out, second = outage(state, "DDDD")
+    assert first == second == [3, 3, 3, 1]
+
+
+def test_a_feed_that_recovers_on_a_retry_does_not_count_towards_an_outage():
+    calls = []
+
+    def flaky(url):  # every channel fails once, then answers
+        calls.append(url)
+        if calls.count(url) == 1:
+            raise rss.RssError("Could not fetch feed: HTTP Error 404: Not Found")
+        return feed_xml(CH, [])
+
+    feeds = rss.FeedReader(flaky, sleep=lambda _s: None)
+    for n in range(6):
+        feeds.read(f"UC{n:022d}")
+    assert len(calls) == 12 and feeds.failed == 0
+
+
 def test_full_unknown_feed_triggers_fallback_capped_at_50(state):
     state.mark_channel_known(CH, KNOWN_SINCE)
     state.mark_seen("old", CH, NOW)

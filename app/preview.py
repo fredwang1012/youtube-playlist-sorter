@@ -60,7 +60,7 @@ def preview(
     judge: llm.Judge | None = None,
 ) -> Preview:
     channels, subs, need_shorts = channels_to_read(graph, yt, state, now)
-    detection = detect_latest(channels, yt, per_channel, fetch=fetch, need_shorts=need_shorts)
+    detection = detect_latest(channels, yt, per_channel, fetch=fetch, need_shorts=need_shorts, state=state)
     videos = sorted(detection.videos, key=lambda v: v.published_at, reverse=True)
     result = Preview(per_channel, len(channels), notes=[f"channel {ch}: {why}" for ch, why in detection.errors])
     result.held = [v for v in videos if v.live_broadcast_content in HELD_STATES]

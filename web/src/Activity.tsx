@@ -67,6 +67,7 @@ function Run({ run, titles }: { run: RunRow; titles: Record<string, string> }) {
             {s.held ? ` · ${s.held} waiting to air` : ""}
             {s.waiting ? ` · ${s.waiting} waiting for the topic filter` : ""}
             {s.llm_calls ? ` · ${s.llm_calls} model call${s.llm_calls === 1 ? "" : "s"}` : ""}
+            {s.feeds_failed ? ` · ${s.feeds_failed} feed${s.feeds_failed === 1 ? "" : "s"} down, read through the API` : ""}
             {units !== undefined ? ` · ${units} units` : ""}
             {duration ? ` · took ${duration}` : ""}
           </p>

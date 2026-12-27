@@ -32,6 +32,8 @@ class World:
         self.inserts: list[str] = []
         self.lagging: set[str] = set()  # channels whose feed does not show their newest upload yet
         self.down: set[str] = set()  # channels whose feed fails during this run
+        self.lookups = 0  # channels.list calls: finding a channel's uploads playlist
+        self.feed_requests = 0
         self._n = 0
         for ch in CHANNELS:
             count = rng.choice([3, 14, 15, 16, 40, 80])  # around the feed size of 15 and the fallback size of 50
@@ -68,6 +70,7 @@ class World:
 
     def fetch(self, url: str) -> bytes:
         ch = url.split("channel_id=")[1]
+        self.feed_requests += 1
         if ch in self.down:
             raise rss.RssError("feed down")
         entries = self._newest(ch, rss.FEED_SIZE + 1)
@@ -83,6 +86,7 @@ class World:
 
     def channels_uploads_playlist(self, channel_id: str) -> str:
         self.meter.record("channels.list", 1)
+        self.lookups += 1
         return "UU" + channel_id[2:]
 
     def playlist_items(self, playlist_id: str, max_items: int) -> list[dict]:
@@ -161,6 +165,29 @@ def test_only_new_uploads_are_filed_and_each_exactly_once(seed, feed_failure):
     missed = set(world.new) - world.deleted - set(world.inserts)
     assert missed == set(), f"{len(missed)} new upload(s) were never filed ({why})"
     assert all(r.errors == [] and r.flood_skipped == 0 for r in reports), why
+
+
+@pytest.mark.parametrize("feed_failure", [0.1, 0.5, 1.0])
+def test_feed_trouble_costs_one_unit_per_channel_and_run(feed_failure):
+    """However long the feeds stay down, each channel's uploads playlist is looked up once, then read for 1 unit."""
+    world, reports = simulate(3, feed_failure)
+    assert 0 < world.lookups <= len(CHANNELS)
+    for r in reports:
+        # one read per channel on the fallback, plus at most: the playlists check, one videos.list, one look at the
+        # destination playlist, and the inserts. The one-off lookups are counted apart.
+        allowed = r.fallback_channels + 3 + sum(r.filed.values()) * INSERT_COST
+        assert r.units_run <= allowed + len(CHANNELS), f"feed failure rate {feed_failure}"
+    spent = sum(r.units_run for r in reports)
+    allowed = sum(r.fallback_channels + 3 + sum(r.filed.values()) * INSERT_COST for r in reports) + world.lookups
+    assert spent <= allowed, f"feed failure rate {feed_failure}"
+
+
+def test_a_full_outage_stops_retrying_every_feed():
+    steps = 20
+    world, _reports = simulate(3, 1.0, steps=steps)
+    # an outage run: the first three channels get three requests each, the other five one each (14, not 24).
+    # The first run and the two closing runs have healthy feeds: one request a channel.
+    assert world.feed_requests == steps * (3 * rss.ATTEMPTS + len(CHANNELS) - 3) + 3 * len(CHANNELS)
 
 
 def test_the_simulation_can_reproduce_the_flood(monkeypatch):
